@@ -41,6 +41,9 @@ export const LiveCameraViewfinder = forwardRef(function LiveCameraViewfinder(
         el.srcObject = null;
       }
     }
+    return () => {
+      if (el?.srcObject === activeStream) el.srcObject = null;
+    };
   }, [activeStream, ref]);
 
   return (

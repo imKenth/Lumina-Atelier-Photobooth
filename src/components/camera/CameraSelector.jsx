@@ -10,8 +10,15 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { useCamera } from '../../features/camera/CameraContext.jsx';
 
-export function CameraSelector({ className = '', variant = 'dark' }) {
-  const { devices, selectedDeviceId, selectCamera, refreshDevices, isLoading } = useCamera();
+export function CameraSelector({ className = '', variant = 'dark', disabled = false }) {
+  const {
+    devices,
+    selectedDeviceId,
+    selectCamera,
+    refreshDevices,
+    isLoading,
+    isCameraActive,
+  } = useCamera();
   const [isOpen, setIsOpen] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
@@ -44,6 +51,7 @@ export function CameraSelector({ className = '', variant = 'dark' }) {
         <button
           type="button"
           onClick={() => setIsOpen((prev) => !prev)}
+          disabled={disabled}
           className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
             isDark
               ? 'border-white/15 bg-black/25 text-white hover:border-[#D4AF37]/50 hover:bg-black/40'
@@ -63,7 +71,7 @@ export function CameraSelector({ className = '', variant = 'dark' }) {
           type="button"
           onClick={handleManualRefresh}
           title="Refresh camera device list"
-          disabled={isRefreshing || isLoading}
+          disabled={disabled || isRefreshing || isLoading}
           className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-xl border transition ${
             isDark
               ? 'border-white/15 bg-black/25 text-white hover:bg-white/10'
@@ -101,11 +109,14 @@ export function CameraSelector({ className = '', variant = 'dark' }) {
                     <button
                       key={dev.deviceId || dev.displayName}
                       type="button"
-                      onClick={() => {
-                        selectCamera(dev.deviceId);
+                      onClick={async () => {
+                        const stream = await selectCamera(dev.deviceId);
                         setIsOpen(false);
-                        toast.success(`Switched to ${dev.displayName}`);
+                        if (stream || !isCameraActive) {
+                          toast.success(`Selected ${dev.displayName}`);
+                        }
                       }}
+                      disabled={disabled}
                       className={`flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 text-left text-xs transition ${
                         isSelected
                           ? isDark

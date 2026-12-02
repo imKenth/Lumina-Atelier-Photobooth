@@ -1,3 +1,5 @@
+import { isRealCapturedPhotoSlot } from './photoValidation.js';
+
 /**
  * Shared template slot geometry and validation.
  *
@@ -263,11 +265,7 @@ export function templateFingerprint(template = {}) {
  * previous template/session are dropped unless they are real captured images.
  */
 export function isCapturedPhotoSlot(slot) {
-  return Boolean(
-    slot &&
-      ((typeof slot.dataUrl === 'string' && slot.dataUrl.length > 0) ||
-        slot.mode === 'simulated')
-  );
+  return isRealCapturedPhotoSlot(slot);
 }
 
 export function reconcileCapturedSlots(captured, template = {}) {
@@ -276,12 +274,20 @@ export function reconcileCapturedSlots(captured, template = {}) {
 
   return Array.from({ length: shots }, (_, index) => {
     const item = source[index];
-    const hasRealImage = item && typeof item.dataUrl === 'string' && item.dataUrl.length > 0;
-    const isStagedFallback = item?.mode === 'simulated';
     const hasMatchingOrder = Number(item?.shotNumber) === index + 1;
-    if (!hasMatchingOrder || (!hasRealImage && !isStagedFallback)) return null;
+    if (!hasMatchingOrder || !isRealCapturedPhotoSlot(item)) return null;
     return { ...item, shotNumber: index + 1 };
   });
+}
+
+export function areRequiredPhotoSlotsComplete(captured, template = {}) {
+  const shots = normalizeShotCount(template.shots);
+  return Array.isArray(captured) &&
+    captured.length >= shots &&
+    Array.from({ length: shots }, (_, index) =>
+      isRealCapturedPhotoSlot(captured[index]) &&
+      Number(captured[index].shotNumber) === index + 1
+    ).every(Boolean);
 }
 
 /**

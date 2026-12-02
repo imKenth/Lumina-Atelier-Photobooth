@@ -22,12 +22,14 @@ function between(text, startMarker, endMarker) {
   return end < 0 ? text.slice(start) : text.slice(start, end);
 }
 
-const photo = (id) => ({ dataUrl: `data:image/png;base64,${id}` });
+const photo = (id) => ({
+  dataUrl: `data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB${id}`,
+});
 
-test('captured photo count only counts real or staged slots', () => {
+test('captured photo count excludes simulated and invalid slots', () => {
   assert.equal(
-    countCapturedPhotos([photo(1), null, { mode: 'simulated' }, {}, undefined]),
-    2
+    countCapturedPhotos([photo(1), null, { mode: 'simulated' }, {}, { dataUrl: 'data:image/png;base64,' }]),
+    1
   );
   assert.equal(countCapturedPhotos(null), 0);
 });

@@ -13,6 +13,18 @@ const CameraContext = createContext(null);
 
 const STORAGE_KEY_SELECTED_CAMERA = 'photobooth_selected_camera_id';
 const STORAGE_KEY_CAMERA_MIRROR = 'photobooth_camera_mirror';
+const CAMERA_INITIALIZATION_TIMEOUT_MS = 15000;
+
+function stopMediaStream(stream) {
+  stream?.getTracks().forEach((track) => {
+    track.onended = null;
+    try {
+      track.stop();
+    } catch {
+      // Tracks can already be stopped by the browser.
+    }
+  });
+}
 
 export function CameraProvider({ children }) {
   const [devices, setDevices] = useState([]);
@@ -30,22 +42,22 @@ export function CameraProvider({ children }) {
   const [resolution, setResolution] = useState({ width: 0, height: 0 });
 
   const activeStreamRef = useRef(null);
+  const cameraActiveRef = useRef(false);
+  const streamRequestRef = useRef(0);
+  const selectedDeviceIdRef = useRef(selectedDeviceId);
+  selectedDeviceIdRef.current = selectedDeviceId;
 
-  // Stop active camera stream tracks
-  const stopStream = useCallback(() => {
-    if (activeStreamRef.current) {
-      activeStreamRef.current.getTracks().forEach((track) => {
-        try {
-          track.stop();
-        } catch {
-          // ignore
-        }
-      });
-      activeStreamRef.current = null;
-    }
+  const stopActiveStream = useCallback(() => {
+    stopMediaStream(activeStreamRef.current);
+    activeStreamRef.current = null;
     setActiveStream(null);
     setResolution({ width: 0, height: 0 });
   }, []);
+
+  const stopStream = useCallback(() => {
+    streamRequestRef.current += 1;
+    stopActiveStream();
+  }, [stopActiveStream]);
 
   // Enumerate all video input devices and categorize them
   const refreshDevices = useCallback(async () => {
@@ -73,7 +85,8 @@ export function CameraProvider({ children }) {
   // Start media stream for a specific deviceId
   const startStream = useCallback(
     async (targetDeviceId) => {
-      stopStream();
+      const requestId = ++streamRequestRef.current;
+      stopActiveStream();
       setCameraError(null);
       setIsLoading(true);
 
@@ -83,7 +96,6 @@ export function CameraProvider({ children }) {
         return null;
       }
 
-      // Constraints: prefer 1080p high quality, fallback to 720p
       const videoConstraints = {
         width: { ideal: 1920, min: 640 },
         height: { ideal: 1080, min: 480 },
@@ -94,11 +106,51 @@ export function CameraProvider({ children }) {
         videoConstraints.deviceId = { exact: targetDeviceId };
       }
 
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: videoConstraints,
-          audio: false,
+      const getStreamWithTimeout = async (constraints) => {
+        let timeoutId;
+        const request = navigator.mediaDevices.getUserMedia(constraints);
+        request.then(
+          (stream) => {
+            if (requestId !== streamRequestRef.current || !cameraActiveRef.current) {
+              stopMediaStream(stream);
+            }
+          },
+          () => {}
+        );
+        const timeout = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            const error = new Error('Camera initialization timed out.');
+            error.name = 'CameraTimeoutError';
+            reject(error);
+          }, CAMERA_INITIALIZATION_TIMEOUT_MS);
         });
+
+        try {
+          return await Promise.race([request, timeout]);
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      };
+
+      try {
+        let stream;
+        try {
+          stream = await getStreamWithTimeout({
+            video: videoConstraints,
+            audio: false,
+          });
+        } catch (error) {
+          if (error.name !== 'OverconstrainedError') throw error;
+          stream = await getStreamWithTimeout({
+            video: targetDeviceId ? { deviceId: { exact: targetDeviceId } } : true,
+            audio: false,
+          });
+        }
+
+        if (requestId !== streamRequestRef.current || !cameraActiveRef.current) {
+          stopMediaStream(stream);
+          return null;
+        }
 
         activeStreamRef.current = stream;
         setActiveStream(stream);
@@ -112,17 +164,21 @@ export function CameraProvider({ children }) {
             setResolution({ width: settings.width, height: settings.height });
           }
 
-          // Listen for track ending (e.g. camera unplugged)
+          // A disconnected camera can only trigger recovery for the current stream.
           videoTrack.onended = () => {
+            if (
+              !cameraActiveRef.current ||
+              activeStreamRef.current !== stream ||
+              requestId !== streamRequestRef.current
+            ) return;
             setCameraError('Camera was disconnected or unmounted.');
-            stopStream();
-            // Automatically refresh device list and try fallback
+            stopActiveStream();
             refreshDevices().then((updated) => {
-              if (updated.length > 0) {
+              if (cameraActiveRef.current && updated.length > 0) {
                 const fallback = updated[0];
                 toast.warning(`Camera disconnected. Switching to ${fallback.displayName}...`);
                 selectCamera(fallback.deviceId);
-              } else {
+              } else if (cameraActiveRef.current) {
                 toast.error('All cameras disconnected. Please connect a USB or built-in webcam.');
               }
             });
@@ -131,12 +187,20 @@ export function CameraProvider({ children }) {
 
         // Re-enumerate devices now that permissions have been granted (labels will be populated)
         await refreshDevices();
+        if (requestId !== streamRequestRef.current) return null;
         setIsLoading(false);
         return stream;
       } catch (err) {
+        if (requestId !== streamRequestRef.current) return null;
+        if (err.name === 'CameraTimeoutError') {
+          streamRequestRef.current += 1;
+          setCameraError('Camera initialization timed out. Check the camera connection and retry.');
+          setIsLoading(false);
+          return null;
+        }
+
         console.error('getUserMedia error:', err);
         setIsLoading(false);
-
         if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
           setPermissionStatus('denied');
           setCameraError('Camera permission denied. Please allow camera permissions in Windows settings.');
@@ -144,30 +208,15 @@ export function CameraProvider({ children }) {
           setCameraError('No camera found on this device. Please connect a USB webcam.');
         } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
           setCameraError('Camera is in use by another application. Please close other software using the camera.');
-        } else if (err.name === 'OverconstrainedError') {
-          // If exact deviceId or resolution failed, attempt relaxed constraints
-          console.warn('Overconstrained error, attempting fallback to any default camera...');
-          try {
-            const fallbackStream = await navigator.mediaDevices.getUserMedia({
-              video: true,
-              audio: false,
-            });
-            activeStreamRef.current = fallbackStream;
-            setActiveStream(fallbackStream);
-            setPermissionStatus('granted');
-            setIsLoading(false);
-            return fallbackStream;
-          } catch (fallbackErr) {
-            setCameraError(`Camera error: ${fallbackErr.message || 'Could not start camera.'}`);
-          }
         } else {
           setCameraError(`Camera error: ${err.message || 'Failed to start video stream.'}`);
         }
 
+        stopActiveStream();
         return null;
       }
     },
-    [refreshDevices, stopStream]
+    [refreshDevices, stopActiveStream]
   );
 
   // Switch to a chosen camera by deviceId
@@ -175,10 +224,43 @@ export function CameraProvider({ children }) {
     async (deviceId) => {
       setSelectedDeviceId(deviceId);
       localStorage.setItem(STORAGE_KEY_SELECTED_CAMERA, deviceId);
-      await startStream(deviceId);
+      if (!cameraActiveRef.current) return null;
+      return startStream(deviceId);
     },
     [startStream]
   );
+
+  const activateCamera = useCallback(async () => {
+    cameraActiveRef.current = true;
+    setCameraError(null);
+    setIsLoading(true);
+    const currentList = await refreshDevices();
+    if (!cameraActiveRef.current) return null;
+
+    let targetDevice = currentList.find(
+      (device) => device.deviceId === selectedDeviceIdRef.current
+    );
+    if (!targetDevice) {
+      targetDevice = currentList[0];
+      const targetId = targetDevice?.deviceId || '';
+      setSelectedDeviceId(targetId);
+      if (targetId) localStorage.setItem(STORAGE_KEY_SELECTED_CAMERA, targetId);
+    }
+
+    if (!targetDevice) {
+      setCameraError('No camera detected. Connect a built-in or USB webcam, then retry.');
+      setIsLoading(false);
+      return null;
+    }
+
+    return startStream(targetDevice.deviceId || undefined);
+  }, [refreshDevices, startStream]);
+
+  const deactivateCamera = useCallback(() => {
+    cameraActiveRef.current = false;
+    stopStream();
+    setIsLoading(false);
+  }, [stopStream]);
 
   // Toggle mirror view
   const toggleMirror = useCallback(() => {
@@ -189,37 +271,21 @@ export function CameraProvider({ children }) {
     });
   }, []);
 
-  // Initial load: enumerate and start active or default camera
+  // Keep the device list current without opening the camera outside the capture screen.
   useEffect(() => {
-    let isMounted = true;
-
-    async function init() {
-      const currentList = await refreshDevices();
-      if (!isMounted) return;
-
-      let targetId = selectedDeviceId;
-
-      // If saved ID doesn't exist in the current device list, pick the first valid one
-      if (!targetId || !currentList.some((d) => d.deviceId === targetId)) {
-        if (currentList.length > 0) {
-          targetId = currentList[0].deviceId;
-          setSelectedDeviceId(targetId);
-          localStorage.setItem(STORAGE_KEY_SELECTED_CAMERA, targetId);
-        }
-      }
-
-      await startStream(targetId || undefined);
-    }
-
-    init();
+    refreshDevices().finally(() => {
+      if (!cameraActiveRef.current) setIsLoading(false);
+    });
 
     // Listen to OS-level hardware plug / unplug events
     const handleDeviceChange = async () => {
-      console.log('devicechange event triggered by mediaDevices');
       const updated = await refreshDevices();
+      if (!cameraActiveRef.current) return;
 
-      // Check if current camera is still plugged in
-      const currentExists = updated.some((d) => d.deviceId === activeStreamRef.current?.getVideoTracks()[0]?.getSettings().deviceId);
+      const currentDeviceId = activeStreamRef.current
+        ?.getVideoTracks()[0]
+        ?.getSettings?.().deviceId;
+      const currentExists = currentDeviceId && updated.some((device) => device.deviceId === currentDeviceId);
       if (!currentExists && updated.length > 0) {
         toast.warning('Active camera disconnected. Automatically switching to available camera.');
         selectCamera(updated[0].deviceId);
@@ -234,13 +300,13 @@ export function CameraProvider({ children }) {
     }
 
     return () => {
-      isMounted = false;
       if (navigator.mediaDevices) {
         navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
       }
+      cameraActiveRef.current = false;
       stopStream();
     };
-  }, []); // Run on mount
+  }, [refreshDevices, selectCamera, stopStream]);
 
   const activeDevice = devices.find((d) => d.deviceId === selectedDeviceId) || devices[0] || null;
 
@@ -260,6 +326,9 @@ export function CameraProvider({ children }) {
         refreshDevices,
         startStream,
         stopStream,
+        activateCamera,
+        deactivateCamera,
+        isCameraActive: cameraActiveRef.current,
         toggleMirror,
       }}
     >

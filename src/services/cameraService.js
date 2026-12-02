@@ -1,3 +1,5 @@
+import { isValidCapturedImageDataUrl } from './photoValidation.js';
+
 /**
  * Camera classification and device helper utilities.
  * Leverages MediaDevices API to inspect, label, and classify devices.
@@ -72,11 +74,24 @@ export function classifyCameraDevice(device, index, totalDevices) {
  * Capture high-resolution still frame from an HTML5 Video element via Canvas API.
  */
 export function captureFrameFromVideo(videoEl, options = {}) {
-  if (!videoEl || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+  const { stream, mirror = false, mimeType = 'image/jpeg', quality = 0.95 } = options;
+  if (!stream || videoEl?.srcObject !== stream) {
+    throw new Error('The active camera stream is not connected to the preview.');
+  }
+
+  const videoTrack = stream.getVideoTracks?.()[0];
+  if (!videoTrack || videoTrack.readyState !== 'live') {
+    throw new Error('The camera stream is no longer active.');
+  }
+
+  if (!videoEl || !Number.isFinite(videoEl.readyState) || videoEl.readyState < 2) {
     throw new Error('Video stream is not ready for capture.');
   }
 
-  const { mirror = false, mimeType = 'image/jpeg', quality = 0.95 } = options;
+  if (!Number.isFinite(videoEl.videoWidth) || !Number.isFinite(videoEl.videoHeight) ||
+      videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) {
+    throw new Error('Video stream is not ready for capture.');
+  }
 
   const canvas = document.createElement('canvas');
   canvas.width = videoEl.videoWidth;
@@ -92,12 +107,23 @@ export function captureFrameFromVideo(videoEl, options = {}) {
     ctx.scale(-1, 1);
   }
 
-  ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+  try {
+    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL(mimeType, quality);
+    if (!isValidCapturedImageDataUrl(dataUrl)) {
+      throw new Error('The camera returned an empty or invalid image.');
+    }
 
-  return {
-    dataUrl: canvas.toDataURL(mimeType, quality),
-    width: canvas.width,
-    height: canvas.height,
-    timestamp: Date.now(),
-  };
+    return {
+      dataUrl,
+      width: canvas.width,
+      height: canvas.height,
+      timestamp: Date.now(),
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'The camera returned an empty or invalid image.') {
+      throw error;
+    }
+    throw new Error('Could not capture a frame from the camera.', { cause: error });
+  }
 }

@@ -18,7 +18,7 @@ function byId(id) {
 function image(index) {
   return {
     shotNumber: index + 1,
-    dataUrl: `data:image/png;base64,photo-${index}`,
+    dataUrl: `data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB${index}`,
   };
 }
 

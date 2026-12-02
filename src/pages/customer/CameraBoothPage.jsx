@@ -2,11 +2,9 @@ import {
   ArrowLeft,
   ArrowRight,
   Camera,
-  CheckCircle2,
   Grid3X3,
   Info,
   RotateCcw,
-  Sparkles,
   Timer,
   X,
 } from 'lucide-react';
@@ -64,7 +62,8 @@ export default function CameraBoothPage() {
   const sequenceStateRef = useRef('idle');
 
   const totalShots = selectedTemplate.shots;
-  const completedCount = capturedSlots.filter(isCapturedPhotoSlot).length;
+  const currentSlots = reconcileCapturedSlots(capturedSlots, selectedTemplate);
+  const completedCount = currentSlots.filter(isCapturedPhotoSlot).length;
   const isSequenceActive = sequenceState === 'countdown' || sequenceState === 'capturing';
   const isStripComplete = areRequiredPhotoSlotsComplete(capturedSlots, selectedTemplate);
 

@@ -13,7 +13,10 @@ function byId(id) {
 }
 
 function image(index) {
-  return { shotNumber: index + 1, dataUrl: `data:image/png;base64,old-${index}` };
+  return {
+    shotNumber: index + 1,
+    dataUrl: `data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB${index}`,
+  };
 }
 
 test('required templates render exactly the expected number of slots', () => {

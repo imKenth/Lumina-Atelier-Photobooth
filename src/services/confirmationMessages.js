@@ -1,17 +1,14 @@
+import { isRealCapturedPhotoSlot } from './photoValidation.js';
+
 /**
- * Dependency-free helpers for customer-facing confirmation warnings.
+ * Helpers for customer-facing confirmation warnings.
  * Kept separate from React so the wording used by every destructive action
  * can be tested directly.
  */
 
 export function countCapturedPhotos(slots) {
   if (!Array.isArray(slots)) return 0;
-  return slots.filter(
-    (slot) =>
-      slot &&
-      ((typeof slot.dataUrl === 'string' && slot.dataUrl.length > 0) ||
-        slot.mode === 'simulated')
-  ).length;
+  return slots.filter(isRealCapturedPhotoSlot).length;
 }
 
 export function photoLossMessage(count, action) {
@@ -67,6 +64,5 @@ export function templateSwitchMessage({
   if (preservedCount > 0 && removedCount === 0) {
     return `${preservedText} in the same numbered slots when you switch to "${templateName}". Empty slots will be added where needed.`;
   }
-
   return photoLossMessage(removedCount, `switch to "${templateName}"`);
 }
