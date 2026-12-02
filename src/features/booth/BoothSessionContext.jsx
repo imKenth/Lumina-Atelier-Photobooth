@@ -87,11 +87,13 @@ function buildBaseEditorConfig(businessSettings, eventConfig = null) {
 
   return {
     ...baseConfig,
+    eventId: eventConfig.eventId || null,
     eventFooterPhotoPath: eventConfig.eventFooterPhotoPath || null,
     eventName: eventConfig.eventName || '',
     eventType: eventConfig.eventType || '',
     eventDate: eventConfig.eventDate || '',
     eventLocation: eventConfig.eventLocation || '',
+    eventDescription: eventConfig.eventDescription || '',
   };
 }
 
@@ -411,6 +413,34 @@ export function BoothSessionProvider({ children }) {
     [invalidateExport]
   );
 
+  const syncEventForComposition = useCallback(
+    (event) => {
+      const eventDetails = {
+        eventId: event?.id == null ? null : String(event.id),
+        eventFooterPhotoPath: event?.footerPhotoPath || null,
+        eventName: event?.eventName || '',
+        eventType: event?.eventType || '',
+        eventDate: event?.eventDate ? new Date(event.eventDate).toLocaleDateString() : '',
+        eventLocation: event?.location || '',
+        eventDescription: event?.description || '',
+      };
+      const current = editorConfigRef.current || {};
+      if (
+        Object.keys(eventDetails).every(
+          (key) => current[key] === eventDetails[key]
+        )
+      ) {
+        return;
+      }
+
+      const next = { ...current, ...eventDetails };
+      editorConfigRef.current = next;
+      dispatchHistory({ type: 'LIVE_UPDATE', config: next });
+      invalidateExport();
+    },
+    [invalidateExport]
+  );
+
   const undo = useCallback(() => {
     if (historyState.index <= 0) return;
     const target = historyState.entries[historyState.index - 1];
@@ -432,73 +462,52 @@ export function BoothSessionProvider({ children }) {
 
   useEffect(() => {
     let cancelled = false;
-    const activeEvent = activeDbSession?.event;
-    const useActiveSessionEvent =
-      activeEvent &&
-      (!selectedEventId || String(activeEvent.id) === String(selectedEventId));
-
-    const applyEvent = (event) => {
-      if (cancelled) return;
-      const footerPhotoPath = event?.footerPhotoPath || null;
-      const eventDetails = {
-        eventName: event?.eventName || '',
-        eventType: event?.eventType || '',
-        eventDate: event?.eventDate ? new Date(event.eventDate).toLocaleDateString() : '',
-        eventLocation: event?.location || '',
-      };
-      const current = editorConfigRef.current || {};
-      if (
-        current.eventFooterPhotoPath === footerPhotoPath &&
-        current.eventName === eventDetails.eventName &&
-        current.eventType === eventDetails.eventType &&
-        current.eventDate === eventDetails.eventDate &&
-        current.eventLocation === eventDetails.eventLocation
-      ) {
+    async function syncSelectedEvent() {
+      if (!dbBridge.isAvailable()) {
+        const activeEvent = activeDbSession?.event;
+        if (
+          !selectedEventId ||
+          (activeEvent && String(activeEvent.id) === String(selectedEventId))
+        ) {
+          syncEventForComposition(activeEvent || null);
+        } else {
+          syncEventForComposition(null);
+        }
         return;
       }
 
-      setEditorConfig(
-        (current) => ({
-          ...current,
-          eventFooterPhotoPath: footerPhotoPath,
-          ...eventDetails,
-        }),
-        false
-      );
-    };
-
-    if (useActiveSessionEvent) {
-      applyEvent(activeEvent);
-    } else if (selectedEventId && dbBridge.isAvailable()) {
-      dbBridge
-        .listBoothEvents()
-        .then((events) => {
-          const event = events.find(
-            (item) => String(item.id) === String(selectedEventId)
-          );
-          applyEvent(event || null);
-        })
-        .catch((error) => {
-          if (!cancelled) {
-            console.warn('Could not load the selected event for the booth preview:', error);
-          }
-        });
-    } else {
-      applyEvent(null);
+      try {
+        const events = await dbBridge.listBoothEvents();
+        if (cancelled) return;
+        const event = selectedEventId
+          ? events.find((item) => String(item.id) === String(selectedEventId))
+          : events.find((item) => item.status === 'Active') ||
+            events.find((item) => item.status === 'Upcoming') ||
+            events[0];
+        syncEventForComposition(event || null);
+      } catch (error) {
+        if (!cancelled) {
+          console.warn('Could not load the selected event for the booth preview:', error);
+          syncEventForComposition(null);
+        }
+      }
     }
+
+    syncSelectedEvent();
 
     return () => {
       cancelled = true;
     };
   }, [
     activeDbSession?.event?.eventDate,
+    activeDbSession?.event?.description,
     activeDbSession?.event?.eventName,
     activeDbSession?.event?.eventType,
     activeDbSession?.event?.footerPhotoPath,
     activeDbSession?.event?.id,
     activeDbSession?.event?.location,
     selectedEventId,
-    setEditorConfig,
+    syncEventForComposition,
   ]);
 
   const resetEdits = useCallback(() => {
@@ -587,6 +596,7 @@ export function BoothSessionProvider({ children }) {
         setCapturedSlots: updateCapturedSlots,
         editorConfig,
         setEditorConfig,
+        syncEventForComposition,
         undo,
         redo,
         canUndo,

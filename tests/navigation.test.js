@@ -28,7 +28,7 @@ test('top customer step navigation is completely removed', () => {
 
 test('customer header keeps brand, event, fullscreen and admin controls', () => {
   assert.match(layout, /STUDIO_BRAND\.name/);
-  assert.match(layout, /STUDIO_BRAND\.activeEvent\.name/);
+  assert.match(layout, /editorConfig\.eventName \|\| 'No active event'/);
   assert.match(layout, /toggleAppFullscreen\(\)/);
   assert.match(layout, /navigate\('\/admin\/login'\)/);
   assert.match(layout, />\s*Admin\s*</);

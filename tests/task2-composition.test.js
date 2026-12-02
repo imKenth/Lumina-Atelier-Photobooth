@@ -175,6 +175,13 @@ test('composition fingerprints change for session, photo, template and edit chan
   assert.notEqual(
     buildCompositionFingerprint({
       ...options,
+      editorConfig: { filterId: 'original', eventId: 'event-b' },
+    }),
+    baseline
+  );
+  assert.notEqual(
+    buildCompositionFingerprint({
+      ...options,
       capturedSlots: [{ ...photo, dataUrl: pngDataUrl(11, 11) }],
     }),
     baseline

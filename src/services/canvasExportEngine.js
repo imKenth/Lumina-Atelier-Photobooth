@@ -195,51 +195,72 @@ async function loadEventFooterPhoto(storedPath) {
 export function calculateEventFooterLayout(template, hasPhoto = false) {
   const width = Math.max(1, Number(template?.width) || 1);
   const height = Math.max(1, Number(template?.height) || 1);
-  const area = template?.footerArea || { x: 0.08, y: 0.9, width: 0.84, height: 0.08 };
+  const area = template?.footerArea || { x: 0.08, y: 0.89, width: 0.84, height: 0.08 };
   const slots = Array.isArray(template?.slots) ? template.slots : [];
   const lastPhotoBottom = slots.reduce(
-    (bottom, slot) => Math.max(bottom, Number(slot.y) + Number(slot.height)),
+    (bottom, slot) => {
+      const slotBottom = Number(slot?.y) + Number(slot?.height);
+      return Number.isFinite(slotBottom) ? Math.max(bottom, slotBottom) : bottom;
+    },
     0
   );
-  const isVerticalStrip = ['strip-3-vertical', 'strip-4-vertical'].includes(
-    template?.layoutType
-  );
-  const left = Math.max(Number(area.x) || 0, 16 / width);
-  const right = Math.min((Number(area.x) || 0) + (Number(area.width) || 0), 1 - 16 / width);
-  const top = isVerticalStrip
-    ? Math.max(Number(area.y) || 0, lastPhotoBottom + 0.008)
-    : lastPhotoBottom + 0.008;
+  const margin = Math.min(16, width / 2, height / 2);
+  const gap = Math.max(1, Math.min(12, Math.min(width, height) * 0.008));
+  const areaX = Number(area.x) || 0;
+  const areaY = Number(area.y) || 0;
+  const areaWidth = Math.max(0, Number(area.width) || 0);
+  const areaHeight = Math.max(0, Number(area.height) || 0);
+  const left = Math.max(areaX * width, margin);
+  const right = Math.min((areaX + areaWidth) * width, width - margin);
+  const top = Math.max(areaY * height, lastPhotoBottom * height + gap);
   const bottom = Math.min(
-    (Number(area.y) || 0) + (Number(area.height) || 0),
-    1 - 16 / height
+    (areaY + areaHeight) * height,
+    height - margin
   );
-  const x = left * width;
-  const y = top * height;
-  const footerWidth = Math.max(0, (right - left) * width);
-  const footerHeight = Math.max(0, (bottom - top) * height);
-  const padding = Math.min(footerWidth * 0.025, footerHeight * 0.1);
+  const x = left;
+  const y = top;
+  const footerWidth = Math.max(0, right - left);
+  const footerHeight = Math.max(0, bottom - top);
+  const padding = Math.min(footerWidth * 0.025, footerHeight * 0.12);
+  const innerWidth = Math.max(0, footerWidth - padding * 2);
   const photoWidth = hasPhoto
-    ? isVerticalStrip
-      ? Math.max(0, footerWidth * 0.23 - padding)
-      : Math.max(0, Math.min(footerWidth * 0.23 - padding, footerHeight * 0.8))
+    ? Math.min(innerWidth * 0.24, footerHeight * 1.8)
     : 0;
-  const photoBox = hasPhoto
-    ? {
-        x: x + padding,
-        y: y + footerHeight * 0.1,
-        width: photoWidth,
-        height: footerHeight * 0.8,
-      }
-    : null;
-  const textStart = hasPhoto
-    ? photoBox.x +
-      photoBox.width +
-      Math.min(footerWidth * 0.035, footerHeight * 0.14)
-    : x + padding;
-  const textWidth = hasPhoto
-    ? Math.max(0, x + footerWidth - textStart - padding)
-    : Math.max(0, footerWidth - padding * 2);
-  const textAlign = hasPhoto && !isVerticalStrip ? 'left' : 'center';
+  const photoHeight = footerHeight * 0.82;
+  const imageGap = Math.min(innerWidth * 0.04, footerHeight * 0.16);
+  const horizontalTextWidth = Math.max(0, innerWidth - photoWidth - imageGap);
+  const minimumTextWidth = Math.min(96, innerWidth * 0.35);
+  const isStacked =
+    hasPhoto &&
+    (horizontalTextWidth < minimumTextWidth || footerWidth < footerHeight * 1.4);
+  let photoBox = null;
+  let textY = y;
+  let textHeight = footerHeight;
+  let textStart = x + padding;
+  let textWidth = Math.max(0, footerWidth - padding * 2);
+
+  if (hasPhoto && !isStacked) {
+    photoBox = {
+      x: x + padding,
+      y: y + (footerHeight - photoHeight) / 2,
+      width: photoWidth,
+      height: photoHeight,
+    };
+    textStart = photoBox.x + photoBox.width + imageGap;
+    textWidth = horizontalTextWidth;
+  } else if (hasPhoto) {
+    const stackedPhotoHeight = footerHeight * 0.34;
+    const stackedGap = Math.min(footerHeight * 0.08, innerWidth * 0.04);
+    photoBox = {
+      x: x + (footerWidth - Math.min(innerWidth, stackedPhotoHeight * 1.8)) / 2,
+      y: y + padding,
+      width: Math.min(innerWidth, stackedPhotoHeight * 1.8),
+      height: stackedPhotoHeight,
+    };
+    textY = photoBox.y + photoBox.height + stackedGap;
+    textHeight = Math.max(0, y + footerHeight - padding - textY);
+  }
+  const textAlign = hasPhoto ? 'left' : 'center';
 
   return {
     x,
@@ -247,14 +268,14 @@ export function calculateEventFooterLayout(template, hasPhoto = false) {
     width: footerWidth,
     height: footerHeight,
     photoBox,
-    textX: hasPhoto
-      ? textAlign === 'left'
-        ? textStart
-        : textStart + textWidth / 2
-      : x + footerWidth / 2,
+    textX: hasPhoto ? textStart : x + footerWidth / 2,
+    textY,
     textWidth,
+    textHeight,
     textAlign,
-    fontSize: Math.min(28, footerHeight * 0.58, textWidth * 0.095),
+    fontSize: Math.min(28, textHeight * 0.68, textWidth * 0.09),
+    detailFontSize: Math.min(18, textHeight * 0.28, textWidth * 0.055),
+    stacked: isStacked,
   };
 }
 
@@ -262,10 +283,10 @@ export function drawContainedFooterPhoto(ctx, image, photoBox) {
   if (!photoBox?.width || !photoBox?.height) return;
   const { x, y, width, height } = photoBox;
   const scale = Math.min(width / image.naturalWidth, height / image.naturalHeight);
-  const drawW = image.naturalWidth * scale;
-  const drawH = image.naturalHeight * scale;
-  const drawX = x + (width - drawW) / 2;
-  const drawY = y + (height - drawH) / 2;
+  const drawW = Math.min(width, image.naturalWidth * scale);
+  const drawH = Math.min(height, image.naturalHeight * scale);
+  const drawX = Math.max(x, x + (width - drawW) / 2);
+  const drawY = Math.max(y, y + (height - drawH) / 2);
 
   ctx.save();
   ctx.fillStyle = '#FFFFFF';
@@ -277,7 +298,8 @@ export function drawContainedFooterPhoto(ctx, image, photoBox) {
   ctx.restore();
 }
 
-function wrapFooterText(ctx, text, maxWidth, maxLines) {
+function wrapFooterText(ctx, text, maxWidth) {
+  if (!text || maxWidth <= 0) return [];
   const words = String(text || '')
     .trim()
     .split(/\s+/)
@@ -312,18 +334,10 @@ function wrapFooterText(ctx, text, maxWidth, maxLines) {
 
     lines.push(line);
     line = word;
-    if (lines.length === maxLines - 1 && remaining.length) {
-      let last = [line, ...remaining].join(' ');
-      while (last && ctx.measureText(`${last}…`).width > maxWidth) {
-        last = last.slice(0, -1).trimEnd();
-      }
-      lines.push(last ? `${last}…` : '');
-      return lines;
-    }
   }
 
   if (line) lines.push(line);
-  return lines.slice(0, maxLines);
+  return lines;
 }
 
 export async function renderTemplateCompositionToCanvas(canvas, options) {
@@ -508,51 +522,78 @@ export async function renderTemplateCompositionToCanvas(canvas, options) {
     ctx.textBaseline = 'middle';
 
     const fontFam = editorConfig.fontFamily || 'Inter, sans-serif';
-    const eventName = String(editorConfig.eventName || '').trim() || 'Celebration';
-    const eventDetails = [
-      editorConfig.eventType,
-      editorConfig.eventDate,
-      editorConfig.eventLocation,
-    ]
-      .filter(Boolean)
-      .join('  •  ');
-    let nameSize = Math.max(4, Math.min(footerLayout.fontSize, editorConfig.fontSize || 28));
-    let detailSize = Math.max(4, Math.min(nameSize * 0.66, footerLayout.height * 0.3));
-    ctx.font = `bold ${nameSize}px ${fontFam}`;
-    let nameLines = wrapFooterText(ctx, eventName, footerLayout.textWidth, 2);
+    const eventName = String(editorConfig.eventName || '').trim() || 'Untitled event';
+    const eventDetails = String(
+      editorConfig.eventDescription ||
+        [
+          editorConfig.eventType,
+          editorConfig.eventDate,
+          editorConfig.eventLocation,
+        ]
+          .filter(Boolean)
+          .join('  •  ')
+    ).trim();
+    const textHeight = footerLayout.textHeight;
+    let nameSize = Math.max(
+      1,
+      Math.min(footerLayout.fontSize, Number(editorConfig.fontSize) || 28)
+    );
+    let detailSize = Math.max(
+      1,
+      Math.min(footerLayout.detailFontSize, nameSize * 0.66)
+    );
+    let nameLines = [];
     let detailLines = [];
-    if (eventDetails) {
-      ctx.font = `italic ${detailSize}px Inter, sans-serif`;
-      detailLines = wrapFooterText(ctx, eventDetails, footerLayout.textWidth, 2);
-    }
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const requiredHeight =
-        nameLines.length * nameSize * 1.12 + detailLines.length * detailSize * 1.12;
-      if (requiredHeight <= footerLayout.height || nameSize <= 4) break;
-      nameSize = Math.max(4, nameSize * 0.9);
-      detailSize = Math.max(4, Math.min(nameSize * 0.66, footerLayout.height * 0.3));
+    let textBlockHeight = 0;
+    const fitText = () => {
       ctx.font = `bold ${nameSize}px ${fontFam}`;
-      nameLines = wrapFooterText(ctx, eventName, footerLayout.textWidth, 2);
-      if (eventDetails) {
-        ctx.font = `italic ${detailSize}px Inter, sans-serif`;
-        detailLines = wrapFooterText(ctx, eventDetails, footerLayout.textWidth, 2);
-      }
+      nameLines = wrapFooterText(ctx, eventName, footerLayout.textWidth);
+      ctx.font = `italic ${detailSize}px Inter, sans-serif`;
+      detailLines = eventDetails
+        ? wrapFooterText(ctx, eventDetails, footerLayout.textWidth)
+        : [];
+      textBlockHeight =
+        nameLines.length * nameSize * 1.12 +
+        detailLines.length * detailSize * 1.12;
+    };
+
+    fitText();
+    for (let attempt = 0; attempt < 80 && textBlockHeight > textHeight; attempt += 1) {
+      nameSize *= 0.9;
+      detailSize = Math.min(detailSize * 0.9, nameSize * 0.66);
+      fitText();
     }
+
+    if (textBlockHeight > textHeight && nameLines.length) {
+      nameSize = Math.max(0.5, textHeight / (nameLines.length * 1.12));
+      detailSize = 0;
+      fitText();
+      detailLines = [];
+      textBlockHeight = nameLines.length * nameSize * 1.12;
+    }
+    if (detailLines.length && textBlockHeight > textHeight) {
+      detailLines = [];
+      textBlockHeight = nameLines.length * nameSize * 1.12;
+    }
+
     const nameLineHeight = nameSize * 1.12;
     const detailLineHeight = detailSize * 1.12;
-    const textHeight =
+    const fittedTextHeight =
       nameLines.length * nameLineHeight + detailLines.length * detailLineHeight;
-    let textY = footerLayout.y + (footerLayout.height - textHeight) / 2 + nameLineHeight / 2;
+    let textY =
+      footerLayout.textY +
+      (footerLayout.textHeight - fittedTextHeight) / 2 +
+      nameLineHeight / 2;
 
     ctx.font = `bold ${nameSize}px ${fontFam}`;
     for (const line of nameLines) {
-      ctx.fillText(line, footerLayout.textX, textY, footerLayout.textWidth);
+      ctx.fillText(line, footerLayout.textX, textY);
       textY += nameLineHeight;
     }
     if (detailLines.length) {
       ctx.font = `italic ${detailSize}px Inter, sans-serif`;
       for (const line of detailLines) {
-        ctx.fillText(line, footerLayout.textX, textY, footerLayout.textWidth);
+        ctx.fillText(line, footerLayout.textX, textY);
         textY += detailLineHeight;
       }
     }

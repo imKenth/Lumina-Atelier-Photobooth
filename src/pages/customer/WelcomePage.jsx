@@ -32,6 +32,7 @@ export default function WelcomePage() {
     selectedEventId,
     setSelectedEventId,
     businessSettings,
+    syncEventForComposition,
   } = useBoothSession();
   const { confirm, dialog } = useConfirmDialog();
   const [guestName, setGuestName] = useState('');
@@ -51,12 +52,21 @@ export default function WelcomePage() {
         if (!active) return;
         const selectable = Array.isArray(events) ? events : [];
         setBoothEvents(selectable);
-        if (selectable.some((event) => String(event.id) === selectedEventId)) return;
-        const activeEvent = selectable.find((event) => event.status === 'Active');
-        setSelectedEventId(activeEvent ? String(activeEvent.id) : '');
+        const event =
+          selectable.find((item) => String(item.id) === selectedEventId) ||
+          selectable.find((item) => item.status === 'Active') ||
+          selectable.find((item) => item.status === 'Upcoming') ||
+          selectable[0] ||
+          null;
+        const nextEventId = event ? String(event.id) : '';
+        if (nextEventId !== selectedEventId) setSelectedEventId(nextEventId);
+        syncEventForComposition(event);
       })
       .catch((error) => {
-        if (active) toast.error(error.message || 'Could not load available events.');
+        if (active) {
+          syncEventForComposition(null);
+          toast.error(error.message || 'Could not load available events.');
+        }
       })
       .finally(() => {
         if (active) setEventsLoading(false);
@@ -65,7 +75,7 @@ export default function WelcomePage() {
     return () => {
       active = false;
     };
-  }, [setSelectedEventId]);
+  }, [selectedEventId, setSelectedEventId, syncEventForComposition]);
 
   const selectedEvent = boothEvents.find((event) => String(event.id) === selectedEventId);
 

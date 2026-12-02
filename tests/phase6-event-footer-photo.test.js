@@ -187,22 +187,24 @@ test('all supported template layouts retain their slots and fit above the footer
     (item) => item.layoutType === 'strip-3-vertical' || item.layoutType === 'strip-4-vertical'
   )) {
     const layout = calculateEventFooterLayout(template, true);
-    const padding = Math.min(layout.width * 0.025, layout.height * 0.1);
-    assert.equal(layout.photoBox.width, layout.width * 0.23 - padding);
-    assert.equal(layout.photoBox.height, layout.height * 0.8);
+    const padding = Math.min(layout.width * 0.025, layout.height * 0.12);
+    assert.equal(
+      layout.photoBox.width,
+      Math.min((layout.width - padding * 2) * 0.24, layout.height * 1.8)
+    );
+    assert.equal(layout.photoBox.height, layout.height * 0.82);
     assert.equal(layout.y, template.footerArea.y * template.height);
-    assert.equal(layout.textAlign, 'center');
+    assert.equal(layout.textAlign, 'left');
   }
 
   for (const template of INITIAL_TEMPLATES.filter(
     (item) => item.layoutType !== 'strip-3-vertical' && item.layoutType !== 'strip-4-vertical'
   )) {
     const layout = calculateEventFooterLayout(template, true);
-    const lastSlotBottom = Math.max(...template.slots.map((slot) => slot.y + slot.height));
-    assert.equal(layout.y, (lastSlotBottom + 0.008) * template.height);
+    assert.equal(layout.y, template.footerArea.y * template.height);
     assert.ok(
-      layout.photoBox.width <= layout.photoBox.height,
-      `${template.name} should not reserve a wide, mostly empty photo area`
+      layout.photoBox.width <= layout.width * 0.24,
+      `${template.name} should size the image relative to available footer width`
     );
     assert.ok(
       layout.textX > layout.photoBox.x + layout.photoBox.width,
@@ -218,7 +220,31 @@ test('all supported template layouts retain their slots and fit above the footer
   const panorama = INITIAL_TEMPLATES.find(
     (template) => template.orientation === 'Landscape' && template.height === 600
   );
-  assert.ok(calculateEventFooterLayout(panorama, true).fontSize >= 18);
+  assert.ok(calculateEventFooterLayout(panorama, true).fontSize >= 12);
+
+  for (const template of [
+    {
+      width: 300,
+      height: 900,
+      slots: [{ x: 0.1, y: 0.1, width: 0.8, height: 0.75 }],
+      footerArea: { x: 0.1, y: 0.88, width: 0.8, height: 0.08 },
+    },
+    {
+      width: 900,
+      height: 300,
+      slots: [{ x: 0.05, y: 0.1, width: 0.9, height: 0.75 }],
+      footerArea: { x: 0.05, y: 0.88, width: 0.9, height: 0.08 },
+    },
+  ]) {
+    const layout = calculateEventFooterLayout(template, true);
+    assert.ok(layout.width > 0 && layout.height > 0);
+    assert.ok(layout.x >= 16);
+    assert.ok(layout.x + layout.width <= template.width - 16);
+    assert.ok(layout.y >= 0.85 * template.height);
+    assert.ok(layout.y + layout.height <= template.height - 16);
+    assert.ok(layout.photoBox.x >= layout.x);
+    assert.ok(layout.photoBox.x + layout.photoBox.width <= layout.x + layout.width);
+  }
 });
 
 test('footer photo is contained within its area before event details are rendered', () => {
@@ -564,7 +590,10 @@ test('PNG and JPEG composition exports render the footer without changing its as
       'A Very Long Celebration Name That Should Scale To Fit The Event Footer Area'
     );
     assert.match(longEvent.titleFont, /bold \d+(?:\.\d+)?px/);
-    assert.match(longEvent.title, /…/);
+    assert.equal(
+      longEvent.title,
+      'A Very Long Celebration Name That Should Scale To Fit The Event Footer Area'
+    );
 
     footerAssetResponse = { exists: false, dataUrl: null };
     calls.length = 0;
@@ -588,7 +617,7 @@ test('PNG and JPEG composition exports render the footer without changing its as
       calls.some(
         (call) =>
           call.method === 'fillText' &&
-          call.args[0] === 'Celebration'
+          call.args[0] === 'Untitled event'
       )
     );
 
@@ -643,14 +672,15 @@ test('shared editor, export, repair, and print paths use the event-aware composi
   const editor = source('src/pages/customer/PhotoEditorPage.jsx');
   const printPreview = source('src/pages/customer/PrintPreviewPage.jsx');
   const context = source('src/features/booth/BoothSessionContext.jsx');
-  assert.match(context, /eventFooterPhotoPath: footerPhotoPath/);
+  assert.match(context, /eventFooterPhotoPath: event\?\.footerPhotoPath \|\| null/);
   assert.match(context, /eventName: event\?\.eventName \|\| ''/);
   assert.match(context, /eventType: event\?\.eventType \|\| ''/);
+  assert.match(context, /eventDescription: event\?\.description \|\| ''/);
   assert.match(context, /activeDbSession\?\.event\?\.eventName/);
   assert.match(context, /\.listBoothEvents\(\)/);
   assert.match(context, /String\(item\.id\) === String\(selectedEventId\)/);
   assert.match(context, /buildBaseEditorConfig\(businessSettings, editorConfigRef\.current\)/);
-  assert.match(context, /eventFooterPhotoPath: eventConfig\.eventFooterPhotoPath \|\| null/);
+  assert.match(context, /syncEventForComposition/);
   assert.match(engine, /await renderTemplateCompositionToCanvas\(exportCanvas/);
   assert.match(editor, /renderTemplateCompositionToCanvas/);
   assert.match(printPreview, /exportCompositionImage/);
@@ -663,12 +693,13 @@ test('shared editor, export, repair, and print paths use the event-aware composi
   assert.match(welcome, /id="booth-event"/);
   assert.match(welcome, /listBoothEvents\(\)/);
   assert.match(context, /eventId: selectedEventIdRef\.current \? Number/);
-  assert.match(context, /eventDetails\.eventName/);
-  assert.match(context, /eventDetails\.eventType/);
+  assert.match(context, /eventName: event\?\.eventName \|\| ''/);
+  assert.match(context, /eventType: event\?\.eventType \|\| ''/);
   assert.match(bridge, /listBoothEvents:/);
   assert.match(preload, /dbListBoothEvents/);
   assert.match(ipc, /ipcMain\.handle\('db:listBoothEvents'/);
   assert.match(ipc, /footerPhotoPath: true/);
+  assert.match(ipc, /description: true/);
   assert.match(ipc, /if \(event\.status === 'Archived'\)/);
 });
 

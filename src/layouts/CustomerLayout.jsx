@@ -8,7 +8,6 @@ import {
   countCapturedPhotos,
   leaveBoothMessage,
 } from '../services/confirmationMessages.js';
-import { dbBridge } from '../services/databaseBridge.js';
 import {
   fetchSystemInfo,
   subscribeFullscreenChange,
@@ -17,12 +16,9 @@ import {
 
 export default function CustomerLayout() {
   const navigate = useNavigate();
-  const { capturedSlots, finalExportedImage, selectedEventId, businessSettings } = useBoothSession();
+  const { capturedSlots, finalExportedImage, editorConfig } = useBoothSession();
   const { confirm, dialog } = useConfirmDialog();
   const [isFullScreen, setIsFullScreen] = useState(false);
-  const [headerEventName, setHeaderEventName] = useState(
-    STUDIO_BRAND.activeEvent.name
-  );
 
   useEffect(() => {
     fetchSystemInfo()
@@ -30,49 +26,6 @@ export default function CustomerLayout() {
       .catch(() => {});
     return subscribeFullscreenChange((next) => setIsFullScreen(next));
   }, []);
-
-  useEffect(() => {
-    let active = true;
-    if (!dbBridge.isAvailable()) {
-      setHeaderEventName(
-        businessSettings?.eventName || STUDIO_BRAND.activeEvent.name
-      );
-      return () => {
-        active = false;
-      };
-    }
-
-    dbBridge
-      .listBoothEvents()
-      .then((events) => {
-        if (!active) return;
-        const eventList = Array.isArray(events) ? events : [];
-        const selectedEvent = selectedEventId
-          ? eventList.find((event) => String(event.id) === String(selectedEventId))
-          : null;
-        const activeEvent =
-          selectedEvent ||
-          eventList.find((event) => event.status === 'Active') ||
-          eventList.find((event) => event.status === 'Upcoming') ||
-          eventList[0];
-        setHeaderEventName(
-          activeEvent?.eventName ||
-            businessSettings?.eventName ||
-            STUDIO_BRAND.activeEvent.name
-        );
-      })
-      .catch(() => {
-        if (active) {
-          setHeaderEventName(
-            businessSettings?.eventName || STUDIO_BRAND.activeEvent.name
-          );
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [selectedEventId, businessSettings?.eventName]);
 
   const handleToggleFullscreen = async () => {
     try {
@@ -113,7 +66,7 @@ export default function CustomerLayout() {
               {STUDIO_BRAND.name}
             </p>
             <p className="text-xs text-emerald-200/80">
-              {headerEventName || STUDIO_BRAND.activeEvent.name}
+              {editorConfig.eventName || 'No active event'}
             </p>
           </div>
         </div>

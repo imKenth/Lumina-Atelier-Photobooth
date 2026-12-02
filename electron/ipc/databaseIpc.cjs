@@ -370,6 +370,7 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
         eventType: true,
         eventDate: true,
         location: true,
+        description: true,
         footerPhotoPath: true,
         status: true,
       },

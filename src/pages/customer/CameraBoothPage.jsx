@@ -8,8 +8,9 @@ import {
   RotateCcw,
   Sparkles,
   Timer,
+  X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { CameraSelector } from '../../components/camera/CameraSelector.jsx';
@@ -25,7 +26,11 @@ import {
   templateChangeNoticeMessage,
 } from '../../services/confirmationMessages.js';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog.js';
-import { reconcileCapturedSlots } from '../../services/templateLayout.js';
+import {
+  areRequiredPhotoSlotsComplete,
+  isCapturedPhotoSlot,
+  reconcileCapturedSlots,
+} from '../../services/templateLayout.js';
 
 const TIMER_OPTIONS = [3, 5, 10];
 
@@ -41,93 +46,122 @@ export default function CameraBoothPage() {
     ensureDbSession,
   } = useBoothSession();
 
-  const { activeStream, isMirror, cameraError } = useCamera();
+  const {
+    activeStream,
+    isMirror,
+    activateCamera,
+    deactivateCamera,
+  } = useCamera();
   const { confirm, dialog } = useConfirmDialog();
 
   const [showGrid, setShowGrid] = useState(true);
   const [countdownValue, setCountdownValue] = useState(null);
-  const [isCapturing, setIsCapturing] = useState(false);
+  const [sequenceState, setSequenceState] = useState('idle');
   const [flashEffect, setFlashEffect] = useState(false);
 
   const videoRef = useRef(null);
+  const sequenceTokenRef = useRef(0);
+  const sequenceStateRef = useRef('idle');
 
   const totalShots = selectedTemplate.shots;
-  const completedCount = capturedSlots.filter(Boolean).length;
+  const completedCount = capturedSlots.filter(isCapturedPhotoSlot).length;
+  const isSequenceActive = sequenceState === 'countdown' || sequenceState === 'capturing';
+  const isStripComplete = areRequiredPhotoSlotsComplete(capturedSlots, selectedTemplate);
 
-  // Real capture function extracting high-resolution frame from HTML5 Video
-  const takeRealPhoto = () => {
-    setFlashEffect(true);
-    setTimeout(() => setFlashEffect(false), 200);
+  const updateSequenceState = useCallback((nextState) => {
+    sequenceStateRef.current = nextState;
+    setSequenceState(nextState);
+  }, []);
 
+  useEffect(() => {
+    activateCamera();
+    return () => {
+      sequenceTokenRef.current += 1;
+      sequenceStateRef.current = 'cancelled';
+      deactivateCamera();
+    };
+  }, [activateCamera, deactivateCamera]);
+
+  const takeRealPhoto = useCallback(() => {
     const currentSlots = reconcileCapturedSlots(capturedSlots, selectedTemplate);
     const slotIndex = currentSlots.findIndex((slot) => !slot);
 
     if (slotIndex === -1) {
       toast.info('All photo slots for this template are already filled.');
-      return;
+      return { success: false, hasMore: false };
     }
 
     const nextCount = slotIndex + 1;
     const videoEl = videoRef.current;
-    if (videoEl && activeStream && videoEl.videoWidth > 0) {
-      try {
-        const photo = captureFrameFromVideo(videoEl, { mirror: isMirror });
-        const captured = {
-          shotNumber: nextCount,
-          dataUrl: photo.dataUrl,
-          width: photo.width,
-          height: photo.height,
-          timestamp: photo.timestamp,
-        };
+    try {
+      const photo = captureFrameFromVideo(videoEl, { mirror: isMirror, stream: activeStream });
+      const captured = {
+        shotNumber: nextCount,
+        dataUrl: photo.dataUrl,
+        width: photo.width,
+        height: photo.height,
+        timestamp: photo.timestamp,
+      };
 
-        setCapturedSlots((prev) => {
-          const next = reconcileCapturedSlots(prev, selectedTemplate);
-          next[slotIndex] = captured;
-          return next;
-        });
-        toast.success(`Photo ${nextCount} of ${totalShots} captured!`);
-
-        // Persist original photo to SQLite & permanent userData storage.
-        // photoOrder stays tied to the exact slot that was re-shot.
-        if (dbBridge.isAvailable()) {
-          ensureDbSession(selectedTemplate)
-            .then((dbSession) => {
-              if (!dbSession?.id) return;
-              return dbBridge.saveSessionPhoto({
-                sessionId: dbSession.id,
-                photoOrder: slotIndex,
-                dataUrl: photo.dataUrl,
-              });
-            })
-            .catch((err) => console.warn('Failed to persist photo to DB:', err));
-        }
-      } catch (err) {
-        console.error('Frame capture error:', err);
-        toast.error('Failed to capture frame from webcam.');
-      }
-    } else {
-      // Fallback if camera stream is temporarily blocked or unavailable
       setCapturedSlots((prev) => {
         const next = reconcileCapturedSlots(prev, selectedTemplate);
-        next[slotIndex] = {
-          shotNumber: nextCount,
-          mode: 'simulated',
-          timestamp: Date.now(),
-        };
+        next[slotIndex] = captured;
         return next;
       });
-      toast.info(`Photo ${nextCount} staged.`);
-    }
-  };
+      setFlashEffect(true);
+      setTimeout(() => setFlashEffect(false), 200);
+      toast.success(`Photo ${nextCount} of ${totalShots} captured!`);
 
-  // Countdown timer sequence
+      if (dbBridge.isAvailable()) {
+        ensureDbSession(selectedTemplate)
+          .then((dbSession) => {
+            if (!dbSession?.id) return;
+            return dbBridge.saveSessionPhoto({
+              sessionId: dbSession.id,
+              photoOrder: slotIndex,
+              dataUrl: photo.dataUrl,
+            });
+          })
+          .catch((err) => console.warn('Failed to persist photo to DB:', err));
+      }
+
+      const remainingSlots = currentSlots.filter((slot) => !slot).length - 1;
+      return { success: true, hasMore: remainingSlots > 0 };
+    } catch (err) {
+      console.error('Frame capture error:', err);
+      toast.error(err instanceof Error ? `Capture failed: ${err.message}` : 'Capture failed. Check the camera and retry.');
+      return { success: false, hasMore: false };
+    }
+  }, [
+    activeStream,
+    capturedSlots,
+    ensureDbSession,
+    isMirror,
+    selectedTemplate,
+    setCapturedSlots,
+    totalShots,
+  ]);
+
+  // The token makes pending countdown work inert after cancellation or navigation.
   useEffect(() => {
-    if (countdownValue === null) return undefined;
+    if (sequenceState !== 'countdown' || countdownValue === null) return undefined;
 
     if (countdownValue <= 0) {
-      takeRealPhoto();
-      setCountdownValue(null);
-      setIsCapturing(false);
+      const sequenceToken = sequenceTokenRef.current;
+      updateSequenceState('capturing');
+      const result = takeRealPhoto();
+      if (sequenceToken !== sequenceTokenRef.current) return undefined;
+
+      if (!result.success) {
+        setCountdownValue(null);
+        updateSequenceState('failed');
+      } else if (result.hasMore) {
+        updateSequenceState('countdown');
+        setCountdownValue(countdownSeconds);
+      } else {
+        setCountdownValue(null);
+        updateSequenceState('completed');
+      }
       return undefined;
     }
 
@@ -136,20 +170,32 @@ export default function CameraBoothPage() {
     }, 1000);
 
     return () => clearTimeout(timer);
-  }, [countdownValue]);
+  }, [countdownValue, countdownSeconds, sequenceState, takeRealPhoto, updateSequenceState]);
 
   const handleStartCaptureSequence = () => {
+    if (sequenceStateRef.current === 'countdown' || sequenceStateRef.current === 'capturing') return;
     if (completedCount >= totalShots) {
       toast.info('All photo slots are filled. Tap Retake to start over or Continue to edit.');
       return;
     }
 
-    setIsCapturing(true);
+    sequenceTokenRef.current += 1;
+    updateSequenceState('countdown');
     setCountdownValue(countdownSeconds);
   };
 
+  const handleCancelCaptureSequence = () => {
+    if (sequenceStateRef.current !== 'countdown' && sequenceStateRef.current !== 'capturing') return;
+    sequenceTokenRef.current += 1;
+    setCountdownValue(null);
+    updateSequenceState('cancelled');
+    toast.info('Capture cancelled. Successfully captured photos were kept.');
+  };
+
   const handleRetakeSingle = async (index) => {
+    if (sequenceStateRef.current === 'countdown' || sequenceStateRef.current === 'capturing') return;
     if (!capturedSlots[index]) return;
+    const sequenceToken = sequenceTokenRef.current;
 
     const confirmed = await confirm({
       title: `Retake photo #${index + 1}?`,
@@ -159,7 +205,8 @@ export default function CameraBoothPage() {
       cancelLabel: 'Keep Photo',
       tone: 'warning',
     });
-    if (!confirmed) return;
+    if (!confirmed || sequenceToken !== sequenceTokenRef.current ||
+        sequenceStateRef.current === 'countdown' || sequenceStateRef.current === 'capturing') return;
 
     // Keep the slot in place so every photo retains its original order.
     setCapturedSlots((prev) => {
@@ -171,8 +218,10 @@ export default function CameraBoothPage() {
   };
 
   const handleRetakeAll = async () => {
+    if (sequenceStateRef.current === 'countdown' || sequenceStateRef.current === 'capturing') return;
     const photoCount = countCapturedPhotos(capturedSlots);
     if (photoCount <= 0) return;
+    const sequenceToken = sequenceTokenRef.current;
 
     const confirmed = await confirm({
       title: 'Retake all photos?',
@@ -182,16 +231,19 @@ export default function CameraBoothPage() {
       cancelLabel: 'Keep Photos',
       tone: 'warning',
     });
-    if (!confirmed) return;
+    if (!confirmed || sequenceToken !== sequenceTokenRef.current ||
+        sequenceStateRef.current === 'countdown' || sequenceStateRef.current === 'capturing') return;
 
     setCountdownValue(null);
-    setIsCapturing(false);
+    updateSequenceState('idle');
     setCapturedSlots([]);
     toast.info('All photos reset. Ready for a fresh session.');
   };
 
   const handleChangeTemplate = async () => {
+    if (sequenceStateRef.current === 'countdown' || sequenceStateRef.current === 'capturing') return;
     const photoCount = countCapturedPhotos(capturedSlots);
+    const sequenceToken = sequenceTokenRef.current;
     if (photoCount > 0) {
       const confirmed = await confirm({
         title: 'Change template?',
@@ -201,14 +253,16 @@ export default function CameraBoothPage() {
         cancelLabel: 'Keep Photos',
         tone: 'warning',
       });
-      if (!confirmed) return;
+      if (!confirmed || sequenceToken !== sequenceTokenRef.current ||
+          sequenceStateRef.current === 'countdown' || sequenceStateRef.current === 'capturing') return;
     }
     navigate('/booth/templates');
   };
 
   const handleContinue = () => {
-    if (completedCount === 0) {
-      toast.warning('Please capture at least one photo before proceeding to editor.');
+    if (sequenceStateRef.current === 'countdown' || sequenceStateRef.current === 'capturing') return;
+    if (!isStripComplete) {
+      toast.warning(`Capture all ${totalShots} required photos before proceeding to the editor.`);
       return;
     }
     // Bound capturedSlots to strictly match template.shots
@@ -230,7 +284,7 @@ export default function CameraBoothPage() {
         {/* Top Controls Bar with Dual Camera Selector */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/15 bg-white/10 px-4 py-3">
           <div className="flex items-center gap-3">
-            <CameraSelector variant="dark" />
+            <CameraSelector variant="dark" disabled={isSequenceActive} />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -242,6 +296,7 @@ export default function CameraBoothPage() {
                   key={sec}
                   type="button"
                   onClick={() => setCountdownSeconds(sec)}
+                  disabled={isSequenceActive}
                   className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                     countdownSeconds === sec
                       ? 'bg-[#D4AF37] text-[#022C22]'
@@ -282,6 +337,7 @@ export default function CameraBoothPage() {
           <button
             type="button"
             onClick={handleChangeTemplate}
+            disabled={isSequenceActive}
             className="inline-flex cursor-pointer items-center gap-2 rounded-2xl bg-white/10 px-5 py-3.5 text-sm font-semibold text-white transition hover:bg-white/20"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -292,7 +348,7 @@ export default function CameraBoothPage() {
             <button
               type="button"
               onClick={handleRetakeAll}
-              disabled={completedCount === 0 || isCapturing}
+              disabled={completedCount === 0 || isSequenceActive}
               className="inline-flex cursor-pointer items-center gap-2 rounded-2xl border border-white/20 bg-white/10 px-5 py-3.5 text-sm font-semibold text-white transition hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <RotateCcw className="h-4 w-4" />
@@ -302,19 +358,32 @@ export default function CameraBoothPage() {
             <button
               type="button"
               onClick={handleStartCaptureSequence}
-              disabled={isCapturing || completedCount >= totalShots}
+              disabled={isSequenceActive || completedCount >= totalShots}
               className="inline-flex cursor-pointer items-center gap-2 rounded-2xl bg-gradient-to-r from-[#D4AF37] to-[#B8901E] px-7 py-3.5 text-base font-bold text-[#022C22] shadow-xl transition hover:brightness-105 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Camera className="h-5 w-5" />
               {completedCount >= totalShots
                 ? 'All Photos Captured!'
-                : `Capture Shot ${completedCount + 1} of ${totalShots}`}
+                : isSequenceActive
+                  ? `Capturing Shot ${completedCount + 1} of ${totalShots}`
+                  : `Capture Strip (${completedCount}/${totalShots})`}
             </button>
+
+            {isSequenceActive && (
+              <button
+                type="button"
+                onClick={handleCancelCaptureSequence}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-2xl border border-rose-300/40 bg-rose-950/50 px-4 py-3.5 text-sm font-semibold text-rose-100 transition hover:bg-rose-900/70"
+              >
+                <X className="h-4 w-4" />
+                Cancel
+              </button>
+            )}
 
             <button
               type="button"
               onClick={handleContinue}
-              disabled={completedCount === 0}
+              disabled={!isStripComplete || isSequenceActive}
               className="inline-flex cursor-pointer items-center gap-2 rounded-2xl bg-white px-6 py-3.5 text-sm font-bold text-[#064E3B] shadow-lg transition hover:bg-emerald-50 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               Continue
@@ -380,7 +449,8 @@ export default function CameraBoothPage() {
                   key={idx}
                   type="button"
                   onClick={() => handleRetakeSingle(idx)}
-                  className="cursor-pointer rounded-lg bg-black/40 border border-white/10 px-2 py-1 text-[10px] text-white hover:bg-rose-900/40 hover:text-rose-200 transition"
+                  disabled={isSequenceActive || !isCapturedPhotoSlot(capturedSlots[idx])}
+                  className="cursor-pointer rounded-lg bg-black/40 border border-white/10 px-2 py-1 text-[10px] text-white hover:bg-rose-900/40 hover:text-rose-200 transition disabled:cursor-not-allowed disabled:opacity-40"
                   title={`Retake shot #${idx + 1}`}
                 >
                   Retake #{idx + 1} ✕
