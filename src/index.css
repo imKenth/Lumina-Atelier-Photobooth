@@ -1,0 +1,43 @@
+@import "tailwindcss";
+
+@theme {
+  --color-emerald-deep: #064E3B;
+  --color-emerald-rich: #065F46;
+  --color-emerald-primary: #059669;
+  --color-emerald-soft: #ECFDF5;
+  --color-gold-accent: #C9A227;
+  --color-gold-bright: #D4AF37;
+  --color-gold-soft: #FEF9E7;
+  --color-surface-bg: #F6F8F7;
+  --color-ink: #0F172A;
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-surface-bg);
+    color: var(--color-ink);
+  }
+}
+
+@keyframes pulse-ring {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.75;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+
+.animate-pulse-ring {
+  animation: pulse-ring 2.6s ease-in-out infinite;
+}

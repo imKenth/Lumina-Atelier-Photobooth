@@ -1,0 +1,209 @@
+// Lumina Atelier Photobooth — SQLite Database Schema (Phase 6)
+// Generator: Prisma Client for Node.js (Electron main process)
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "windows"]
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Users (Admin Accounts) ───────────────────────────────────────────────────
+model User {
+  id           Int      @id @default(autoincrement())
+  name         String
+  username     String   @unique
+  passwordHash String
+  role         String   @default("admin") // "admin" | "superadmin"
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([role])
+}
+
+// ─── Customers ────────────────────────────────────────────────────────────────
+model Customer {
+  id           Int            @id @default(autoincrement())
+  name         String
+  email        String?
+  phone        String?
+  address      String?
+  notes        String?
+  archivedAt   DateTime?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @default(now()) @updatedAt
+  events       Event[]
+  sessions     PhotoSession[]
+  transactions Transaction[]
+
+  @@index([name])
+  @@index([email])
+  @@index([phone])
+  @@index([createdAt])
+}
+
+// ─── Events ───────────────────────────────────────────────────────────────────
+model Event {
+  id          Int            @id @default(autoincrement())
+  eventName   String
+  eventType   String         @default("General")
+  eventDate   DateTime
+  location    String?
+  footerPhotoPath String?
+  description String?
+  status      String         @default("Upcoming") // "Upcoming" | "Active" | "Completed" | "Archived"
+  customerId  Int?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+  customer    Customer?      @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  sessions    PhotoSession[]
+
+  @@index([customerId])
+  @@index([eventDate])
+  @@index([status])
+}
+
+// ─── Templates ────────────────────────────────────────────────────────────────
+model Template {
+  id            Int            @id @default(autoincrement())
+  templateKey   String         @unique // e.g. "tpl-2x2"
+  name          String
+  description   String?
+  layoutType    String
+  orientation   String         @default("Portrait")
+  width         Int
+  height        Int
+  shots         Int            @default(1)
+  configuration String         // JSON: slots array and footer config
+  isActive      Boolean        @default(true)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  sessions      PhotoSession[]
+
+  @@index([isActive])
+}
+
+// ─── Photo Sessions ──────────────────────────────────────────────────────────
+model PhotoSession {
+  id            Int           @id @default(autoincrement())
+  sessionCode   String        @unique // e.g. "SES-0001"
+  customerId    Int?
+  eventId       Int?
+  templateId    Int
+  sessionStatus String        @default("Active") // "Active" | "Completed" | "Abandoned"
+  totalPhotos   Int           @default(0)
+  startedAt     DateTime      @default(now())
+  completedAt   DateTime?
+
+  customer      Customer?     @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  event         Event?        @relation(fields: [eventId], references: [id], onDelete: SetNull)
+  template      Template      @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  photos        Photo[]
+  transactions  Transaction[]
+  printJobs     PrintJob[]
+
+  @@index([customerId])
+  @@index([eventId])
+  @@index([templateId])
+  @@index([sessionStatus])
+  @@index([startedAt])
+}
+
+// ─── Photos ───────────────────────────────────────────────────────────────────
+model Photo {
+  id               Int          @id @default(autoincrement())
+  sessionId        Int
+  originalPath     String       // path to saved original JPEG from webcam
+  editedPath       String?      // path to final composition PNG (set after editing)
+  imageFormat      String?
+  photoOrder       Int          @default(0) // 0-indexed position in template slot
+  createdAt        DateTime     @default(now())
+
+  session          PhotoSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+
+  @@unique([sessionId, photoOrder])
+  @@index([sessionId])
+  @@index([createdAt])
+}
+
+// Legacy records are retained for preservation only; the app no longer exposes
+// or writes payment workflows.
+model Transaction {
+  id              Int          @id @default(autoincrement())
+  transactionCode String       @unique // e.g. "TXN-000123"
+  sessionId       Int
+  printJobId      Int?         @unique
+  customerId      Int?
+  subtotal        Float        @default(0)
+  discount        Float        @default(0)
+  total           Float        @default(0)
+  amountPaid      Float        @default(0)
+  balance         Float        @default(0)
+  paymentMethod   String       @default("Cash") // "Cash" | "GCash" | "Card" | "Free"
+  paymentStatus   String       @default("Unpaid") // "Paid" | "Partial" | "Unpaid" | "Refunded"
+  notes           String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @default(now()) @updatedAt
+
+  session         PhotoSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  printJob        PrintJob?    @relation(fields: [printJobId], references: [id], onDelete: SetNull)
+  customer        Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
+  @@index([sessionId])
+  @@index([customerId])
+  @@index([paymentStatus])
+  @@index([createdAt])
+}
+
+// ─── Print Jobs ───────────────────────────────────────────────────────────────
+model PrintJob {
+  id              Int          @id @default(autoincrement())
+  jobCode         String       @unique // e.g. "PRT-0001"
+  sessionId       Int
+  compositionPath String?      // final composition image path sent to printer
+  imageFormat     String?      // approved print image format, e.g. image/png
+  printerName     String
+  paperSize       String       @default("4x6")
+  orientation     String       @default("Portrait")
+  copies          Int          @default(1)
+  // Legacy billing columns remain mapped so existing rows are not dropped.
+  pricePerCopy    Float        @default(0)
+  totalPrice      Float        @default(0)
+  color           Boolean      @default(true)
+  borderless      Boolean      @default(true)
+  status          String       @default("Queued") // "Queued" | "Printing" | "Completed" | "Failed" | "Cancelled"
+  errorMessage    String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @default(now()) @updatedAt
+  completedAt     DateTime?
+
+  session         PhotoSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  transaction     Transaction?
+
+  @@index([sessionId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ─── Business Settings ────────────────────────────────────────────────────────
+model BusinessSettings {
+  id               Int      @id @default(1) // singleton row
+  businessName     String   @default("Lumina Atelier Photobooth")
+  logoPath         String?
+  address          String?
+  contactNumber    String?
+  currency         String   @default("PHP")
+  defaultPrinter   String?
+  defaultPaperSize String   @default("4x6")
+  // Legacy preference column is preserved but unused by the application.
+  printPricingJson String   @default("{\"4x6\":150,\"5x7\":220,\"A4\":350,\"Letter\":320}")
+  eventName        String   @default("Lumina Studio")
+  eventType        String   @default("Wedding Reception")
+  eventDate        String   @default("")
+  eventLocation    String   @default("")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}

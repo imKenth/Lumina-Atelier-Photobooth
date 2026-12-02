@@ -1,0 +1,103 @@
+/**
+ * Camera classification and device helper utilities.
+ * Leverages MediaDevices API to inspect, label, and classify devices.
+ */
+
+export function classifyCameraDevice(device, index, totalDevices) {
+  const label = (device.label || '').toLowerCase();
+  
+  // Heuristics for built-in vs external USB webcams
+  const isBuiltIn =
+    label.includes('integrated') ||
+    label.includes('internal') ||
+    label.includes('built-in') ||
+    label.includes('builtin') ||
+    label.includes('facetime') ||
+    label.includes('front') ||
+    label.includes('ir camera') ||
+    (totalDevices === 1 && !label.includes('usb') && !label.includes('external'));
+
+  const isUsb =
+    label.includes('usb') ||
+    label.includes('external') ||
+    label.includes('logitech') ||
+    label.includes('c920') ||
+    label.includes('c922') ||
+    label.includes('brio') ||
+    label.includes('razer') ||
+    label.includes('insta360') ||
+    label.includes('obsbot') ||
+    label.includes('elgato') ||
+    label.includes('streamcam') ||
+    label.includes('avermedia') ||
+    label.includes('cam link');
+
+  let type = 'other';
+  let typeLabel = 'Detected Camera';
+  let badgeColor = 'slate';
+
+  if (isBuiltIn && !isUsb) {
+    type = 'builtin';
+    typeLabel = 'Built-in Webcam';
+    badgeColor = 'emerald';
+  } else if (isUsb) {
+    type = 'usb';
+    typeLabel = 'USB External Camera';
+    badgeColor = 'gold';
+  } else if (index === 0 && totalDevices > 1) {
+    // If undetermined, first camera on a laptop is frequently internal, but we mark clearly as potential built-in
+    type = 'builtin';
+    typeLabel = 'Primary / Built-in Camera';
+    badgeColor = 'emerald';
+  } else {
+    type = 'usb';
+    typeLabel = 'External / Secondary Camera';
+    badgeColor = 'gold';
+  }
+
+  const displayName = device.label || `Camera ${index + 1} (${typeLabel})`;
+
+  return {
+    deviceId: device.deviceId,
+    groupId: device.groupId,
+    rawLabel: device.label || '',
+    displayName,
+    type,
+    typeLabel,
+    badgeColor,
+  };
+}
+
+/**
+ * Capture high-resolution still frame from an HTML5 Video element via Canvas API.
+ */
+export function captureFrameFromVideo(videoEl, options = {}) {
+  if (!videoEl || videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+    throw new Error('Video stream is not ready for capture.');
+  }
+
+  const { mirror = false, mimeType = 'image/jpeg', quality = 0.95 } = options;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = videoEl.videoWidth;
+  canvas.height = videoEl.videoHeight;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not initialize 2D canvas context.');
+  }
+
+  if (mirror) {
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+  }
+
+  ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+
+  return {
+    dataUrl: canvas.toDataURL(mimeType, quality),
+    width: canvas.width,
+    height: canvas.height,
+    timestamp: Date.now(),
+  };
+}
