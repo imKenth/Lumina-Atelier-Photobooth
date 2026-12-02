@@ -5,6 +5,10 @@ const { registerPrinterIpc } = require('./ipc/printerIpc.cjs');
 const { registerDatabaseIpc } = require('./ipc/databaseIpc.cjs');
 const { createAllowedOriginChecker } = require('./services/originPolicy.cjs');
 const {
+  cleanupStalePrintTemporaryFiles,
+  cleanupStaleTemporaryPhotoFiles,
+} = require('./services/storageService.cjs');
+const {
   disconnectDatabase,
   initializeDatabase,
 } = require('./services/databaseService.cjs');
@@ -126,6 +130,14 @@ if (!gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     try {
       await initializeDatabase();
+      const photoTemps = cleanupStaleTemporaryPhotoFiles();
+      const printTemps = cleanupStalePrintTemporaryFiles();
+      if (photoTemps.removed || printTemps.removed) {
+        console.info('[Recovery] Removed abandoned temporary files:', {
+          photos: photoTemps.removed,
+          printing: printTemps.removed,
+        });
+      }
     } catch (err) {
       console.error('Database initialization failed:', err);
       dialog.showErrorBox(

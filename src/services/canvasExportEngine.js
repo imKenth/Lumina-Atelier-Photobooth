@@ -12,10 +12,27 @@
  */
 
 import { EDITOR_BACKGROUNDS, PHOTO_FILTERS, THEME_FRAMES } from '../data/editorAssets.js';
+import { validateCanvasDimensions } from './canvasSafety.js';
 import { normalizeTemplate } from './templateLayout.js';
 
 // Cache loaded images to prevent repeated asynchronous decoding
 const imageCache = new Map();
+const MAX_CACHED_IMAGE_PIXELS = 32_000_000;
+
+function cacheLoadedImage(src, image) {
+  imageCache.delete(src);
+  imageCache.set(src, image);
+
+  let cachedPixels = 0;
+  for (const cachedImage of imageCache.values()) {
+    cachedPixels += cachedImage.naturalWidth * cachedImage.naturalHeight;
+  }
+  while (cachedPixels > MAX_CACHED_IMAGE_PIXELS && imageCache.size > 1) {
+    const [oldestKey, oldestImage] = imageCache.entries().next().value;
+    imageCache.delete(oldestKey);
+    cachedPixels -= oldestImage.naturalWidth * oldestImage.naturalHeight;
+  }
+}
 
 function loadImage(src) {
   if (!src) return Promise.reject(new Error('No image source provided'));
@@ -30,12 +47,17 @@ function loadImage(src) {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
-      imageCache.set(src, img);
+      try {
+        validateCanvasDimensions(img.naturalWidth, img.naturalHeight);
+        cacheLoadedImage(src, img);
+      } catch (error) {
+        reject(error);
+        return;
+      }
       resolve(img);
     };
     img.onerror = (err) => {
-      console.warn('Image failed to load in canvas engine:', src);
-      reject(err);
+      reject(new Error('Image decoding failed in the canvas renderer.', { cause: err }));
     };
     img.src = src;
   });
@@ -349,24 +371,37 @@ export async function renderTemplateCompositionToCanvas(canvas, options) {
     signal = null,
   } = options;
 
-  if (!canvas || !template) return;
-  const footerPhoto = await loadEventFooterPhoto(editorConfig.eventFooterPhotoPath);
-  if (signal?.cancelled) return;
-
+  if (!canvas || !template) {
+    throw new Error('A target canvas and template are required to render the composition.');
+  }
+  const rawWidth = Number(template.width);
+  const rawHeight = Number(template.height);
+  validateCanvasDimensions(rawWidth, rawHeight, exportScale);
   // Always render from a validated template. A stale saved configuration with
   // too many (or overlapping) slots must never produce duplicate photos.
   const safeTemplate = normalizeTemplate(template);
   const baseW = safeTemplate.width;
   const baseH = safeTemplate.height;
+  const dimensions = validateCanvasDimensions(baseW, baseH, exportScale);
+  const footerPhoto = await loadEventFooterPhoto(editorConfig.eventFooterPhotoPath);
+  if (signal?.cancelled) {
+    offscreen.width = 0;
+    offscreen.height = 0;
+    return;
+  }
 
   // Render atomically into an offscreen canvas to prevent concurrent async draws
   // (e.g. React StrictMode double-mount or rapid slider changes) from overlapping
   const offscreen = document.createElement('canvas');
-  offscreen.width = Math.round(baseW * exportScale);
-  offscreen.height = Math.round(baseH * exportScale);
+  offscreen.width = dimensions.width;
+  offscreen.height = dimensions.height;
 
   const ctx = offscreen.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) {
+    offscreen.width = 0;
+    offscreen.height = 0;
+    throw new Error('Could not allocate a 2D canvas for the composition.');
+  }
 
   ctx.save();
   ctx.scale(exportScale, exportScale);
@@ -637,10 +672,15 @@ export async function renderTemplateCompositionToCanvas(canvas, options) {
   canvas.width = offscreen.width;
   canvas.height = offscreen.height;
   const targetCtx = canvas.getContext('2d');
-  if (targetCtx) {
-    targetCtx.clearRect(0, 0, canvas.width, canvas.height);
-    targetCtx.drawImage(offscreen, 0, 0);
+  if (!targetCtx) {
+    offscreen.width = 0;
+    offscreen.height = 0;
+    throw new Error('Could not allocate the output canvas for the composition.');
   }
+  targetCtx.clearRect(0, 0, canvas.width, canvas.height);
+  targetCtx.drawImage(offscreen, 0, 0);
+  offscreen.width = 0;
+  offscreen.height = 0;
 }
 
 /**
@@ -656,15 +696,34 @@ export async function exportCompositionImage(options) {
     scale = 2, // 2x gives 2400x3600 print-ready resolution
   } = options;
 
+  if (!['image/png', 'image/jpeg'].includes(format)) {
+    throw new Error('Composition exports support PNG or JPEG only.');
+  }
+  if (!Number.isFinite(quality) || quality < 0 || quality > 1) {
+    throw new Error('Image export quality must be between zero and one.');
+  }
   const exportCanvas = document.createElement('canvas');
-  await renderTemplateCompositionToCanvas(exportCanvas, {
-    template,
-    capturedPhotos,
-    editorConfig,
-    exportScale: scale,
-  });
+  const dimensions = validateCanvasDimensions(template?.width, template?.height, scale);
+  let dataUrl;
+  try {
+    await renderTemplateCompositionToCanvas(exportCanvas, {
+      template,
+      capturedPhotos,
+      editorConfig,
+      exportScale: scale,
+    });
 
-  const dataUrl = exportCanvas.toDataURL(format, quality);
+    dataUrl = exportCanvas.toDataURL(format, quality);
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith(`data:${format};base64,`)) {
+      throw new Error('Canvas export returned an empty or invalid image.');
+    }
+  } catch (error) {
+    exportCanvas.width = 0;
+    exportCanvas.height = 0;
+    throw new Error(`Could not export the composition: ${error.message || 'image processing failed.'}`, {
+      cause: error,
+    });
+  }
   const extension = format === 'image/jpeg' ? 'jpg' : 'png';
   const filename = `lumina-photobooth-${template.id}-${Date.now()}.${extension}`;
 
@@ -672,8 +731,8 @@ export async function exportCompositionImage(options) {
     dataUrl,
     filename,
     format,
-    width: exportCanvas.width,
-    height: exportCanvas.height,
+    width: dimensions.width,
+    height: dimensions.height,
     download: () => {
       const link = document.createElement('a');
       link.href = dataUrl;

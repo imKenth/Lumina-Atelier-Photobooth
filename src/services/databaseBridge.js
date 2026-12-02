@@ -67,6 +67,7 @@ export const dbBridge = {
   completeSession: (sessionId) => requireApi('dbCompleteSession')(sessionId),
   listSessions: (filter = 500) =>
     (api()?.dbListSessions ? api().dbListSessions(filter) : Promise.resolve([])),
+  resumeSession: (sessionId) => requireApi('dbResumeSession')(sessionId),
   listGallery: () => (api()?.dbListGallery ? api().dbListGallery() : Promise.resolve([])),
   deletePhoto: (photoId) => requireApi('dbDeletePhoto')(photoId),
 

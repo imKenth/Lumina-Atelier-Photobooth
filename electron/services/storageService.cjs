@@ -11,6 +11,57 @@ function getPhotosRootDir() {
   return dir;
 }
 
+function cleanupStaleTemporaryPhotoFiles({ now = Date.now(), ageLimitMs = 24 * 60 * 60 * 1000 } = {}) {
+  const root = getPhotosRootDir();
+  let removed = 0;
+
+  function walk(directory) {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const fullPath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile() && /^\.lumina-[a-f0-9]{32}\.tmp$/.test(entry.name)) {
+        const stat = fs.statSync(fullPath);
+        if (now - stat.mtimeMs >= ageLimitMs) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      }
+    }
+  }
+
+  walk(root);
+  return { removed };
+}
+
+function cleanupStalePrintTemporaryFiles({ now = Date.now(), ageLimitMs = 24 * 60 * 60 * 1000 } = {}) {
+  const root = getPhotosRootDir();
+  let removed = 0;
+  const knownTemporaryFiles = [
+    {
+      directory: path.join(root, '.print-cache'),
+      pattern: /^(?:PRT|TEST)-[A-Za-z0-9_-]{1,64}-[a-f0-9]{8}\.png$/,
+    },
+    {
+      directory: path.join(root, '.print-windows'),
+      pattern: /^(?:PRT|TEST)-[A-Za-z0-9_-]{1,64}-[a-f0-9]{8}\.html$/,
+    },
+  ];
+
+  for (const { directory, pattern } of knownTemporaryFiles) {
+    if (!fs.existsSync(directory)) continue;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || !pattern.test(entry.name)) continue;
+      const fullPath = path.join(directory, entry.name);
+      if (now - fs.statSync(fullPath).mtimeMs >= ageLimitMs) {
+        fs.unlinkSync(fullPath);
+        removed += 1;
+      }
+    }
+  }
+  return { removed };
+}
+
 function sanitizeCode(code) {
   return String(code || 'SESSION')
     .replace(/[^a-zA-Z0-9_-]/g, '_')
@@ -18,17 +69,62 @@ function sanitizeCode(code) {
 }
 
 function parseDataUrl(dataUrl) {
+  const maxBytes = 64 * 1024 * 1024;
   if (typeof dataUrl !== 'string') {
     throw new Error('Image dataUrl must be a string.');
   }
-  const match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,(.+)$/);
+  if (dataUrl.length > Math.ceil((maxBytes * 4) / 3) + 128) {
+    throw new Error('Image data exceeds the 64 MB storage limit.');
+  }
+  const match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/]+={0,2})$/);
   if (!match) {
     throw new Error('Invalid image data URL format.');
   }
   const mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
   const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
   const buffer = Buffer.from(match[2], 'base64');
+  if (!buffer.length || buffer.length > maxBytes) {
+    throw new Error('Image data exceeds the 64 MB storage limit or is empty.');
+  }
+  const isPng =
+    mimeType === 'image/png' &&
+    buffer.length >= 8 &&
+    buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const isJpeg =
+    mimeType === 'image/jpeg' &&
+    buffer.length >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff;
+  const isWebp =
+    mimeType === 'image/webp' &&
+    buffer.length >= 12 &&
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WEBP';
+  if (!isPng && !isJpeg && !isWebp) {
+    throw new Error('Image content does not match its declared format.');
+  }
   return { mimeType, ext, buffer };
+}
+
+function writeFileAtomically(filePath, buffer) {
+  const tempPath = path.join(
+    path.dirname(filePath),
+    `.lumina-${crypto.randomBytes(16).toString('hex')}.tmp`
+  );
+  let descriptor;
+  try {
+    descriptor = fs.openSync(tempPath, 'wx');
+    fs.writeFileSync(descriptor, buffer);
+    fs.fsyncSync(descriptor);
+    fs.closeSync(descriptor);
+    descriptor = undefined;
+    fs.renameSync(tempPath, filePath);
+  } catch (error) {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+    if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    throw error;
+  }
 }
 
 /**
@@ -59,7 +155,7 @@ function saveOriginalPhoto({ sessionCode, photoOrder = 0, dataUrl }) {
   const uniqueSuffix = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const filename = `shot-${Number(photoOrder) + 1}-${uniqueSuffix}.${ext}`;
   const absPath = path.join(originalsDir, filename);
-  fs.writeFileSync(absPath, buffer);
+  writeFileAtomically(absPath, buffer);
 
   const relativePath = path.relative(root, absPath).replace(/\\/g, '/');
   return { relativePath, absolutePath: absPath, size: buffer.length, mimeType };
@@ -78,7 +174,7 @@ function saveEditedComposition({ sessionCode, dataUrl }) {
   const uniqueSuffix = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const filename = `composition-${uniqueSuffix}.${ext}`;
   const absPath = path.join(editedDir, filename);
-  fs.writeFileSync(absPath, buffer);
+  writeFileAtomically(absPath, buffer);
 
   const relativePath = path.relative(root, absPath).replace(/\\/g, '/');
   return { relativePath, absolutePath: absPath, size: buffer.length };
@@ -132,12 +228,21 @@ function deleteStoredImage(storedPath) {
  * Copies the entire photos directory to a target backup folder.
  */
 function backupPhotosToDirectory(targetDir) {
-  const root = getPhotosRootDir();
-  const dest = path.join(targetDir, `lumina-photos-backup-${Date.now()}`);
-  fs.mkdirSync(dest, { recursive: true });
-  if (fs.existsSync(root)) {
-    fs.cpSync(root, dest, { recursive: true });
+  fs.mkdirSync(targetDir, { recursive: true });
+  const root = fs.realpathSync(getPhotosRootDir());
+  const destination = fs.realpathSync(targetDir);
+  const relativeDestination = path.relative(root, destination);
+  if (
+    relativeDestination === '' ||
+    (!relativeDestination.startsWith(`..${path.sep}`) &&
+      relativeDestination !== '..' &&
+      !path.isAbsolute(relativeDestination))
+  ) {
+    throw new Error('Choose a backup destination outside the live photo storage folder.');
   }
+  const dest = path.join(destination, `lumina-photos-backup-${Date.now()}`);
+  fs.mkdirSync(dest, { recursive: false });
+  fs.cpSync(root, dest, { recursive: true, errorOnExist: true, force: false });
   return { success: true, path: dest };
 }
 
@@ -171,6 +276,10 @@ function saveEventFooterPhotoInRoot(dataUrl, photosRoot) {
   if (typeof dataUrl !== 'string' || dataUrl.length > Math.ceil((maxBytes * 4) / 3) + 128) {
     throw new Error('Event footer photo must be smaller than 10 MB.');
   }
+  const encoded = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  if (Buffer.from(encoded, 'base64').length > maxBytes) {
+    throw new Error('Event footer photo must be smaller than 10 MB.');
+  }
 
   const { mimeType, ext, buffer } = parseDataUrl(dataUrl);
   if (!buffer.length || buffer.length > maxBytes) {
@@ -200,7 +309,7 @@ function saveEventFooterPhotoInRoot(dataUrl, photosRoot) {
   fs.mkdirSync(directory, { recursive: true });
   const fileName = `${crypto.randomBytes(16).toString('hex')}.${ext}`;
   const absolutePath = path.join(directory, fileName);
-  fs.writeFileSync(absolutePath, buffer, { flag: 'wx' });
+  writeFileAtomically(absolutePath, buffer);
   return {
     relativePath: path.relative(photosRoot, absolutePath).replace(/\\/g, '/'),
     size: buffer.length,
@@ -223,4 +332,6 @@ module.exports = {
   deleteStoredImage,
   backupPhotosToDirectory,
   getStorageStats,
+  cleanupStaleTemporaryPhotoFiles,
+  cleanupStalePrintTemporaryFiles,
 };

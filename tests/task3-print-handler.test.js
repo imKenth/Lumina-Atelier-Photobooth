@@ -30,6 +30,7 @@ function createHarness({
   const printCalls = [];
   const pendingPrints = [];
   const printWaiters = [];
+  const successfulPrints = [];
 
   const owner = {
     isDestroyed: () => false,
@@ -98,6 +99,7 @@ function createHarness({
       fsPromises,
       crypto: { randomBytes: () => Buffer.from('12345678', 'hex') },
       storage,
+      recordPrintSuccess: (details) => successfulPrints.push(details),
     },
   });
 
@@ -128,6 +130,7 @@ function createHarness({
     loaded,
     destroyed,
     printCalls,
+    successfulPrints,
     waitForPrintCall: (index = 0) =>
       printCalls.length > index
         ? Promise.resolve()
@@ -152,6 +155,8 @@ test('full print handler returns success, applies options and cleans up', async 
   assert.equal(result.imageFormat, 'image/png');
   assert.equal(result.imageWidth, 2400);
   assert.equal(result.imageHeight, 3600);
+  assert.equal(h.successfulPrints[0].jobId, 'PRT-200101');
+  assert.equal(h.successfulPrints[0].imagePath, 'SES-1/edited/composition.png');
 
   assert.equal(h.loaded.length, 1);
   assert.match(h.loaded[0], /\.print-windows/);
@@ -174,6 +179,7 @@ test('full print handler reports printer failure without success and still clean
   const result = await h.printHandler(h.event, h.payload({ jobId: 'PRT-200102' }));
 
   assert.equal(result.success, false);
+  assert.deepEqual(h.successfulPrints, []);
   assert.match(result.error, /Printer offline/);
   assert.equal(h.destroyed.length, 1);
   assert.ok(h.deleted.includes(h.loaded[0]));

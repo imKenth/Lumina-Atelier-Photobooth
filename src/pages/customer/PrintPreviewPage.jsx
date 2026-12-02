@@ -101,6 +101,18 @@ export default function PrintPreviewPage() {
     };
   }, []);
 
+  useEffect(() => {
+    const requiredShots = Number(selectedTemplate?.shots);
+    if (
+      Number.isInteger(requiredShots) &&
+      requiredShots > 0 &&
+      countCapturedPhotos(capturedSlots) < requiredShots
+    ) {
+      toast.error('Capture all required photos before printing this session.');
+      navigate('/booth/camera', { replace: true });
+    }
+  }, [capturedSlots, navigate, selectedTemplate]);
+
   // A repaired or externally invalidated composition path cannot be trusted.
   // Drop the in-memory export so a fresh PNG is generated below.
   useEffect(() => {

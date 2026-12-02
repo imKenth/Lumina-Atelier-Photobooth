@@ -8,6 +8,8 @@ import {
   useRef,
   useState,
 } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { toast } from 'sonner';
 import { getStoredTemplates, saveStoredTemplates } from '../../data/templatesData.js';
 import { exportCompositionImage } from '../../services/canvasExportEngine.js';
 import {
@@ -20,6 +22,13 @@ import {
   isLosslessPngComposition,
 } from '../../services/compositionState.js';
 import { dbBridge } from '../../services/databaseBridge.js';
+import { runSingleFlight } from '../../services/singleFlight.js';
+import {
+  isActiveSessionInScope,
+  mergeRecoveredTemplate,
+  preserveActiveSessionTemplate,
+  restoreCapturedPhotoSlots,
+} from '../../services/sessionRecovery.js';
 import {
   createEditorHistory,
   editorHistoryReducer,
@@ -98,6 +107,8 @@ function buildBaseEditorConfig(businessSettings, eventConfig = null) {
 }
 
 export function BoothSessionProvider({ children }) {
+  const location = useLocation();
+  const navigate = useNavigate();
   const [templates, setTemplates] = useState(() => getStoredTemplates());
   const [selectedTemplateId, setSelectedTemplateIdRaw] = useState(() => {
     const list = getStoredTemplates();
@@ -145,6 +156,9 @@ export function BoothSessionProvider({ children }) {
   const sessionCreationRef = useRef(null);
   const templateFingerprintRef = useRef(null);
   const ensureDbSessionRef = useRef(async () => null);
+  const restoredSessionRef = useRef(null);
+  const restoreOperationRef = useRef(null);
+  const recoveryPendingRef = useRef(false);
 
   templatesRef.current = templates;
   selectedTemplateIdRef.current = selectedTemplateId;
@@ -154,6 +168,7 @@ export function BoothSessionProvider({ children }) {
   selectedCustomerIdRef.current = selectedCustomerId;
   capturedSlotsRef.current = capturedSlots;
   editorConfigRef.current = editorConfig;
+  recoveryPendingRef.current = Boolean(location.state?.resumeSession);
 
   const compositionFingerprint = useMemo(
     () =>
@@ -260,8 +275,18 @@ export function BoothSessionProvider({ children }) {
         dbBridge.getSettings(),
       ]);
 
-      if (Array.isArray(dbTemplates) && dbTemplates.length > 0) {
-        const normalized = dbTemplates.map(normalizeTemplate).filter(Boolean);
+      // Recovery owns the template list until the restored session is active.
+      // Afterward, keep the active session's template even if it was removed
+      // from the database so the restored slot identity cannot be lost.
+      if (
+        !recoveryPendingRef.current &&
+        Array.isArray(dbTemplates) &&
+        dbTemplates.length > 0
+      ) {
+        const normalized = preserveActiveSessionTemplate(
+          dbTemplates.map(normalizeTemplate).filter(Boolean),
+          activeDbSessionRef.current
+        );
         templatesRef.current = normalized;
         setTemplates(normalized);
         saveStoredTemplates(normalized);
@@ -305,6 +330,72 @@ export function BoothSessionProvider({ children }) {
     refreshFromDatabase();
   }, [refreshFromDatabase]);
 
+  useEffect(() => {
+    const recovery = location.state?.resumeSession;
+    if (!recovery?.session?.id || restoredSessionRef.current === recovery.session.id) return;
+
+    let cancelled = false;
+    async function restoreSession() {
+      try {
+        const recoveredTemplate = normalizeTemplate(recovery.session.template);
+        if (!recoveredTemplate || recoveredTemplate.templateKey !== recovery.session.template.templateKey) {
+          throw new Error('The saved session template is invalid or incompatible.');
+        }
+        if (restoreOperationRef.current?.sessionId !== recovery.session.id) {
+          restoreOperationRef.current = {
+            sessionId: recovery.session.id,
+            promise: restoreCapturedPhotoSlots(recoveredTemplate, recovery.photos),
+          };
+        }
+        const slots = await restoreOperationRef.current.promise;
+        if (cancelled) return;
+
+        // The recovered session must keep its own validated slot layout even
+        // when the template was edited after the session started.
+        const nextTemplates = mergeRecoveredTemplate(
+          templatesRef.current,
+          recoveredTemplate
+        );
+        templatesRef.current = nextTemplates;
+        setTemplates(nextTemplates);
+        selectedTemplateIdRef.current = recoveredTemplate.id;
+        selectedTemplateRef.current = recoveredTemplate;
+        userSelectedTemplateRef.current = true;
+        setSelectedTemplateIdRaw(recoveredTemplate.id);
+        activeDbSessionRef.current = {
+          ...recovery.session,
+          templateKey: recovery.session.template.templateKey,
+        };
+        setActiveDbSession(activeDbSessionRef.current);
+        selectedEventIdRef.current = recovery.session.eventId
+          ? String(recovery.session.eventId)
+          : '';
+        setSelectedEventId(selectedEventIdRef.current);
+        selectedCustomerIdRef.current = recovery.session.customerId || null;
+        setSelectedCustomerId(selectedCustomerIdRef.current);
+        capturedSlotsRef.current = slots;
+        setCapturedSlotsRaw(slots);
+        setCompositionPath(null);
+        invalidateExport();
+        restoredSessionRef.current = recovery.session.id;
+        restoreOperationRef.current = null;
+        toast.success(`Session ${recovery.session.sessionCode} restored with its original photos.`);
+      } catch (error) {
+        if (cancelled) return;
+        restoreOperationRef.current = null;
+        toast.error(error.message || 'Could not restore the interrupted session.');
+        navigate('/admin/sessions', { replace: true, state: null });
+        return;
+      }
+      if (!cancelled) navigate(location.pathname, { replace: true, state: null });
+    }
+
+    restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [invalidateExport, location.pathname, location.state, navigate]);
+
   const selectTemplate = useCallback(
     (templateId) => {
       const nextId =
@@ -342,46 +433,53 @@ export function BoothSessionProvider({ children }) {
 
     const template = normalizeTemplate(templateOverride || selectedTemplateRef.current);
     const expectedKey = template?.templateKey || template?.id || 'tpl-2x2';
+    const expectedCustomerId = selectedCustomerIdRef.current
+      ? Number(selectedCustomerIdRef.current)
+      : null;
+    const expectedEventId = selectedEventIdRef.current
+      ? Number(selectedEventIdRef.current)
+      : null;
+    const scopeKey = JSON.stringify([
+      expectedKey,
+      expectedCustomerId,
+      expectedEventId,
+    ]);
     const active = activeDbSessionRef.current;
-    const activeKey = active?.templateKey || active?.template?.templateKey || active?.template?.id;
-
-    if (active?.id && activeKey === expectedKey) return active;
-    if (sessionCreationRef.current?.key === expectedKey) {
-      return sessionCreationRef.current.promise;
+    if (
+      isActiveSessionInScope(active, {
+        templateKey: expectedKey,
+        customerId: expectedCustomerId,
+        eventId: expectedEventId,
+      })
+    ) {
+      return active;
     }
-
-    const promise = (async () => {
+    return runSingleFlight(sessionCreationRef, scopeKey, async () => {
       try {
         const created = await dbBridge.createSession({
           templateKey: expectedKey,
-          customerId: selectedCustomerIdRef.current || null,
-          eventId: selectedEventIdRef.current ? Number(selectedEventIdRef.current) : null,
+          customerId: expectedCustomerId,
+          eventId: expectedEventId,
         });
 
-        const currentKey =
+        const currentScopeKey = JSON.stringify([
           normalizeTemplate(selectedTemplateRef.current)?.templateKey ||
-          selectedTemplateIdRef.current;
-        if (currentKey && currentKey !== expectedKey) {
-          sessionCreationRef.current = null;
-          return ensureDbSessionRef.current();
-        }
+            selectedTemplateIdRef.current,
+          selectedCustomerIdRef.current ? Number(selectedCustomerIdRef.current) : null,
+          selectedEventIdRef.current ? Number(selectedEventIdRef.current) : null,
+        ]);
+        if (currentScopeKey !== scopeKey) return null;
 
         const decorated = { ...created, templateKey: expectedKey };
         activeDbSessionRef.current = decorated;
         setActiveDbSession(decorated);
         return decorated;
       } catch (err) {
-        console.warn('Failed to create DB PhotoSession:', err);
-        return null;
-      } finally {
-        if (sessionCreationRef.current?.key === expectedKey) {
-          sessionCreationRef.current = null;
-        }
+        throw new Error('Could not create the photo session. Captured photos remain in this booth session.', {
+          cause: err,
+        });
       }
-    })();
-
-    sessionCreationRef.current = { key: expectedKey, promise };
-    return promise;
+    });
   }, []);
 
   ensureDbSessionRef.current = ensureDbSession;
@@ -480,7 +578,10 @@ export function BoothSessionProvider({ children }) {
         const events = await dbBridge.listBoothEvents();
         if (cancelled) return;
         const event = selectedEventId
-          ? events.find((item) => String(item.id) === String(selectedEventId))
+          ? events.find((item) => String(item.id) === String(selectedEventId)) ||
+            (String(activeDbSession?.event?.id || '') === String(selectedEventId)
+              ? activeDbSession.event
+              : null)
           : events.find((item) => item.status === 'Active') ||
             events.find((item) => item.status === 'Upcoming') ||
             events[0];
@@ -542,6 +643,8 @@ export function BoothSessionProvider({ children }) {
     async function runRepair() {
       if (!dbBridge.isAvailable() || !shouldRunCompositionRepair()) return;
       try {
+        const authSession = await dbBridge.getSession();
+        if (!authSession?.authenticated) return;
         const [sessions, templates, settings] = await Promise.all([
           dbBridge.listSessions(),
           dbBridge.listTemplates(),

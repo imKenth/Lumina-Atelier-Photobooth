@@ -1,5 +1,6 @@
-const { app, dialog, ipcMain } = require('electron');
+const { app, dialog, ipcMain: electronIpcMain, nativeImage } = require('electron');
 const bcrypt = require('bcryptjs');
+const { consumePrintSuccess, hasPrintSuccess } = require('../services/printProof.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
@@ -29,13 +30,26 @@ const {
 } = require('../services/reportService.cjs');
 const {
   copyDirectoryMerge,
-  countFiles,
-  createBackupFolderName,
   validateBackupFolder,
-  writeBackupManifest,
 } = require('../services/backupService.cjs');
+const {
+  createVerifiedBackup,
+  getDatabaseCounts,
+  resolveBackupPhotoReferences,
+  validateDatabaseFileCopy,
+  validateRestorePhotoConflicts,
+} = require('../services/backupCoordinator.cjs');
+const {
+  assertSessionCanAcceptPhotos,
+  assertSessionHasCompletePhotos,
+  assertSessionCanComplete,
+  isInterruptedSession,
+  validateInterruptedSessionForResume,
+} = require('../services/sessionLifecycle.cjs');
 
 let currentAdminUser = null;
+let maintenanceInProgress = null;
+const applicationStartedAt = Date.now();
 
 function formatTemplateRow(row) {
   let config = {};
@@ -68,10 +82,47 @@ function formatTemplateRow(row) {
 }
 
 function registerDatabaseIpc({ isAllowedOrigin }) {
+  const nativeIpcMain = electronIpcMain;
+  let activeRequests = 0;
+  const idleWaiters = [];
+  const maintenanceChannels = new Set(['db:backupAll', 'db:backupPhotos', 'db:restoreAll']);
+  const ipcMain = {
+    handle(channel, listener) {
+      return nativeIpcMain.handle(channel, async (event, ...args) => {
+        if (maintenanceChannels.has(channel)) return listener(event, ...args);
+        activeRequests += 1;
+        try {
+          return await listener(event, ...args);
+        } finally {
+          activeRequests -= 1;
+          if (activeRequests === 0) {
+            for (const resolve of idleWaiters.splice(0)) resolve();
+          }
+        }
+      });
+    },
+  };
+
+  function waitForActiveRequests() {
+    if (activeRequests === 0) return Promise.resolve();
+    return new Promise((resolve) => idleWaiters.push(resolve));
+  }
+
+  async function beginMaintenance(operation) {
+    if (maintenanceInProgress) {
+      throw new Error(`Cannot start ${operation}; ${maintenanceInProgress} is already in progress.`);
+    }
+    maintenanceInProgress = operation;
+    await waitForActiveRequests();
+  }
+
   function assertValidSender(event) {
     const senderUrl = event?.senderFrame?.url || '';
     if (!isAllowedOrigin(senderUrl)) {
       throw new Error('Unauthorized IPC sender origin.');
+    }
+    if (maintenanceInProgress) {
+      throw new Error(`Database ${maintenanceInProgress} is in progress. Please retry after it finishes.`);
     }
   }
 
@@ -125,6 +176,7 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
       currentAdminUser = null;
       return { loggedOut: true };
     }
+
     currentAdminUser = { ...user };
     return { loggedOut: false };
   }
@@ -966,8 +1018,14 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
       throw new Error('sessionId and dataUrl are required.');
     }
 
-    const session = await prisma.photoSession.findUnique({ where: { id: sessionId } });
-    if (!session) throw new Error('Photo session not found.');
+    const session = await prisma.photoSession.findUnique({
+      where: { id: sessionId },
+      include: { template: { select: { shots: true } } },
+    });
+    assertSessionCanAcceptPhotos(session);
+    if (photoOrder >= session.template.shots) {
+      throw new Error(`photoOrder must address one of the template's ${session.template.shots} slots.`);
+    }
 
     const savedFile = saveOriginalPhoto({
       sessionCode: session.sessionCode,
@@ -975,34 +1033,48 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
       dataUrl,
     });
 
-    // Replace existing photo at the same photoOrder if retaking, else create
-    const existing = await prisma.photo.findFirst({
-      where: { sessionId, photoOrder },
-    });
-
     let photoRecord;
-    if (existing) {
-      deleteStoredImage(existing.originalPath);
-      photoRecord = await prisma.photo.update({
-        where: { id: existing.id },
-        data: { originalPath: savedFile.relativePath, imageFormat: savedFile.mimeType },
-      });
-    } else {
-      photoRecord = await prisma.photo.create({
-        data: {
-          sessionId,
-          originalPath: savedFile.relativePath,
-          imageFormat: savedFile.mimeType,
-          photoOrder,
-        },
-      });
-    }
+    let previousOriginalPath = null;
+    try {
+      const saved = await prisma.$transaction(async (transaction) => {
+        const currentSession = await transaction.photoSession.findUnique({ where: { id: sessionId } });
+        assertSessionCanAcceptPhotos(currentSession);
 
-    const count = await prisma.photo.count({ where: { sessionId } });
-    await prisma.photoSession.update({
-      where: { id: sessionId },
-      data: { totalPhotos: count },
-    });
+        const existing = await transaction.photo.findFirst({
+          where: { sessionId, photoOrder },
+        });
+        let photo;
+        if (existing) {
+          previousOriginalPath = existing.originalPath;
+          photo = await transaction.photo.update({
+            where: { id: existing.id },
+            data: { originalPath: savedFile.relativePath, imageFormat: savedFile.mimeType },
+          });
+        } else {
+          photo = await transaction.photo.create({
+            data: {
+              sessionId,
+              originalPath: savedFile.relativePath,
+              imageFormat: savedFile.mimeType,
+              photoOrder,
+            },
+          });
+        }
+        const count = await transaction.photo.count({ where: { sessionId } });
+        await transaction.photoSession.update({
+          where: { id: sessionId },
+          data: { totalPhotos: count },
+        });
+        return { photo, count };
+      });
+      photoRecord = saved.photo;
+    } catch (error) {
+      deleteStoredImage(savedFile.relativePath);
+      throw error;
+    }
+    if (previousOriginalPath && previousOriginalPath !== savedFile.relativePath) {
+      deleteStoredImage(previousOriginalPath);
+    }
 
     return {
       photo: photoRecord,
@@ -1020,27 +1092,27 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
       throw new Error('sessionId and dataUrl are required.');
     }
 
-    const session = await prisma.photoSession.findUnique({ where: { id: sessionId } });
-    if (!session) throw new Error('Photo session not found.');
+    const session = await prisma.photoSession.findUnique({
+      where: { id: sessionId },
+      include: { template: true, photos: true },
+    });
+    assertSessionCanAcceptPhotos(session);
+    assertSessionHasCompletePhotos(session.photos, session.template);
 
     const savedFile = saveEditedComposition({
       sessionCode: session.sessionCode,
       dataUrl,
     });
 
-    // Store edited composition path on the session's photos without overwriting originalPath
-    await prisma.photo.updateMany({
-      where: { sessionId },
-      data: { editedPath: savedFile.relativePath },
-    });
-
-    await prisma.photoSession.update({
-      where: { id: sessionId },
-      data: {
-        sessionStatus: 'Completed',
-        completedAt: new Date(),
-      },
-    });
+    try {
+      await prisma.photo.updateMany({
+        where: { sessionId },
+        data: { editedPath: savedFile.relativePath },
+      });
+    } catch (error) {
+      deleteStoredImage(savedFile.relativePath);
+      throw error;
+    }
 
     return {
       editedPath: savedFile.relativePath,
@@ -1051,19 +1123,37 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
     assertValidSender(event);
     const prisma = getPrismaClient();
     const id = positiveInt(sessionId, 'Session ID');
-    const existing = await prisma.photoSession.findUnique({ where: { id } });
-    if (!existing) throw new Error('Photo session not found.');
-    return prisma.photoSession.update({
-      where: { id },
-      data: {
-        sessionStatus: 'Completed',
-        completedAt: existing.completedAt || new Date(),
-      },
+    return prisma.$transaction(async (transaction) => {
+      const existing = await transaction.photoSession.findUnique({
+        where: { id },
+        include: { template: true, photos: true },
+      });
+      if (!existing) throw new Error('Photo session not found.');
+      const completedPrintJob = await transaction.printJob.findFirst({
+        where: { sessionId: id, status: 'Completed' },
+        select: { id: true },
+      });
+      const completion = assertSessionCanComplete({
+        session: existing,
+        photos: existing.photos,
+        template: existing.template,
+        hasCompletedPrintJob: Boolean(completedPrintJob),
+      });
+      if (completion.alreadyCompleted) return existing;
+
+      return transaction.photoSession.update({
+        where: { id },
+        data: {
+          sessionStatus: 'Completed',
+          completedAt: new Date(),
+        },
+      });
     });
   });
 
   ipcMain.handle('db:listSessions', async (event, filter = 500) => {
     assertValidSender(event);
+    assertAdminAuth();
     const prisma = getPrismaClient();
     const options = typeof filter === 'number' ? { limit: filter } : filter || {};
     const take = Math.min(1000, Math.max(1, Number(options.limit) || 500));
@@ -1095,7 +1185,7 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
         { template: { name: { contains: search } } },
       ];
     }
-    return prisma.photoSession.findMany({
+    const sessions = await prisma.photoSession.findMany({
       take,
       where,
       orderBy: { startedAt: 'desc' },
@@ -1107,6 +1197,63 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
         printJobs: true,
       },
     });
+    return sessions.map((session) => ({
+      ...session,
+      interrupted:
+        isInterruptedSession(session) ||
+        new Date(session.startedAt).getTime() < applicationStartedAt,
+    }));
+  });
+
+  ipcMain.handle('db:resumeSession', async (event, sessionId) => {
+    assertValidSender(event);
+    assertAdminAuth();
+    const id = positiveInt(sessionId, 'Session ID');
+    const prisma = getPrismaClient();
+    const session = await prisma.photoSession.findUnique({
+      where: { id },
+      include: { template: true, customer: true, event: true, photos: true },
+    });
+    const recovery = validateInterruptedSessionForResume({
+      session,
+      applicationStartedAt,
+      resolvePhoto(storedPath) {
+        const absolutePath = resolveSafePhotoPath(storedPath);
+        const realRoot = fs.realpathSync(getPhotosRootDir());
+        const realPath = fs.realpathSync(absolutePath);
+        const relative = path.relative(realRoot, realPath);
+        if (
+          !relative ||
+          relative === '..' ||
+          relative.startsWith(`..${path.sep}`) ||
+          path.isAbsolute(relative)
+        ) {
+          throw new Error('Photo path resolves outside the application photo folder.');
+        }
+        const buffer = fs.readFileSync(realPath);
+        const png = buffer.length >= 8 &&
+          buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+        const jpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+        const webp = buffer.length >= 12 &&
+          buffer.toString('ascii', 0, 4) === 'RIFF' &&
+          buffer.toString('ascii', 8, 12) === 'WEBP';
+        const mimeType = png ? 'image/png' : jpeg ? 'image/jpeg' : webp ? 'image/webp' : null;
+        if (!mimeType) throw new Error('The original photo has an unsupported or corrupted file signature.');
+        return { absolutePath: realPath, buffer, mimeType };
+      },
+      decodePhoto(filePath) {
+        const image = nativeImage.createFromPath(filePath);
+        if (image.isEmpty()) throw new Error('Electron could not decode the original image.');
+        return image.getSize();
+      },
+    });
+    return {
+      session: {
+        ...recovery.session,
+        template: formatTemplateRow(recovery.session.template),
+      },
+      photos: recovery.photos,
+    };
   });
 
   ipcMain.handle('db:listGallery', async (event) => {
@@ -1209,6 +1356,9 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
       throw new Error('Copies must be between 1 and 10.');
     }
     const status = validatePrintStatus(payload?.status || 'Queued');
+    if (status !== 'Queued' && status !== 'Printing') {
+      throw new Error('A print job must start as Queued or Printing.');
+    }
     const imageFormat = payload?.imageFormat ? String(payload.imageFormat) : null;
     if (imageFormat && !imageFormat.startsWith('image/')) {
       throw new Error('Print image format must be an image MIME type.');
@@ -1259,8 +1409,12 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
     if (!existing) throw new Error('Print job not found.');
 
     const status = validatePrintStatus(payload?.status || existing.status);
+    if (existing.status === 'Completed' && status === 'Completed') return existing;
     if (existing.status === 'Completed' && status !== 'Completed') {
       throw new Error('A completed print job cannot be reopened.');
+    }
+    if (status === 'Completed' && !hasPrintSuccess(existing.jobCode, existing)) {
+      throw new Error('A print job can only be completed after the main process confirms printing.');
     }
 
     const completedAt =
@@ -1268,7 +1422,7 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
         ? existing.completedAt || new Date()
         : null;
 
-    return prisma.printJob.update({
+    const updated = await prisma.printJob.update({
       where: { id },
       data: {
         status,
@@ -1284,6 +1438,8 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
         session: { include: { template: true, customer: true, event: true } },
       },
     });
+    if (status === 'Completed') consumePrintSuccess(existing.jobCode, updated);
+    return updated;
   });
 
   ipcMain.handle('db:recordTestPrint', async (event, payload) => {
@@ -1510,73 +1666,19 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
     });
     if (result.canceled || !result.filePaths?.[0]) return { canceled: true };
 
-    const prisma = getPrismaClient();
-    const photosRoot = getPhotosRootDir();
-    const photoRecords = await prisma.photo.findMany({
-      select: { originalPath: true, editedPath: true },
-    });
-    const eventRecords = await prisma.event.findMany({
-      select: { footerPhotoPath: true },
-    });
-    const referencedPhotoFiles = [];
-    for (const photo of photoRecords) {
-      for (const storedPath of [photo.originalPath, photo.editedPath]) {
-        if (!storedPath) continue;
-        const absolutePath = resolveSafePhotoPath(storedPath);
-        if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
-          throw new Error(`Cannot complete backup: referenced photo is missing (${storedPath}).`);
-        }
-        referencedPhotoFiles.push(path.relative(photosRoot, absolutePath));
-      }
+    await beginMaintenance('backup');
+    try {
+      return await createVerifiedBackup({
+        parentDirectory: result.filePaths[0],
+        prisma: getPrismaClient(),
+        photosRoot: getPhotosRootDir(),
+        resolveSafePhotoPath,
+        backupDatabaseToFile,
+        validateDatabaseFile,
+      });
+    } finally {
+      maintenanceInProgress = null;
     }
-    for (const event of eventRecords) {
-      if (!event.footerPhotoPath) continue;
-      const absolutePath = resolveSafePhotoPath(event.footerPhotoPath);
-      if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
-        throw new Error(
-          `Cannot complete backup: referenced event footer photo is missing (${event.footerPhotoPath}).`
-        );
-      }
-      referencedPhotoFiles.push(path.relative(photosRoot, absolutePath));
-    }
-
-    const folder = path.join(result.filePaths[0], createBackupFolderName());
-    fs.mkdirSync(folder, { recursive: true });
-
-    const database = await backupDatabaseToFile(path.join(folder, 'photobooth.db'));
-    const backupPhotosDir = path.join(folder, 'photos');
-    const photos = copyDirectoryMerge(photosRoot, backupPhotosDir);
-    for (const relativePath of referencedPhotoFiles) {
-      const backupPath = path.resolve(backupPhotosDir, relativePath);
-      if (!backupPath.startsWith(path.resolve(backupPhotosDir) + path.sep) || !fs.existsSync(backupPath)) {
-        throw new Error(`Cannot complete backup: required photo was not copied (${relativePath}).`);
-      }
-    }
-    const counts = {
-      users: await prisma.user.count(),
-      customers: await prisma.customer.count(),
-      events: await prisma.event.count(),
-      templates: await prisma.template.count(),
-      sessions: await prisma.photoSession.count(),
-      photos: await prisma.photo.count(),
-      printJobs: await prisma.printJob.count(),
-    };
-    const manifest = writeBackupManifest(folder, {
-      counts,
-      databaseSize: database.size,
-      photoFiles: photos.copied,
-      photoBytes: photos.bytes,
-      photoRoot: photosRoot,
-    });
-
-    return {
-      success: true,
-      path: folder,
-      database,
-      photos,
-      manifest,
-      counts,
-    };
   });
 
   ipcMain.handle('db:restoreAll', async (event) => {
@@ -1588,59 +1690,66 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
     });
     if (result.canceled || !result.filePaths?.[0]) return { canceled: true };
 
-    const backup = validateBackupFolder(result.filePaths[0]);
-    const storedPaths = await validateDatabaseFile(backup.dbPath);
-    for (const storedPath of storedPaths) {
-      if (!storedPath) continue;
-      if (path.isAbsolute(storedPath) && !backup.manifest.photoRoot) {
-        throw new Error('Backup manifest is missing the photo storage root for an absolute photo path.');
+    await beginMaintenance('restore');
+    try {
+      const backup = validateBackupFolder(result.filePaths[0]);
+      const storedPaths = await validateDatabaseFileCopy(
+        backup.dbPath,
+        validateDatabaseFile
+      );
+      const relativeReferences = resolveBackupPhotoReferences(
+        storedPaths,
+        backup.photosDir,
+        backup.manifest.photoRoot
+      );
+      validateRestorePhotoConflicts(relativeReferences, backup.photosDir, getPhotosRootDir());
+
+      const safetyBackup = await createVerifiedBackup({
+        parentDirectory: path.join(app.getPath('userData'), 'restore-safety'),
+        prefix: 'pre-restore-',
+        prisma: getPrismaClient(),
+        photosRoot: getPhotosRootDir(),
+        resolveSafePhotoPath,
+        backupDatabaseToFile,
+        validateDatabaseFile,
+      });
+      const photos = copyDirectoryMerge(backup.photosDir, getPhotosRootDir());
+      const database = await restoreDatabaseFromFile(
+        backup.dbPath,
+        path.join(safetyBackup.path, 'photobooth.db')
+      );
+
+      const prisma = getPrismaClient();
+      const session = await refreshAdminSessionAfterRestore(prisma);
+      const counts = await getDatabaseCounts(prisma);
+
+      return {
+        success: true,
+        restoredFrom: backup.folder,
+        database,
+        safetyBackup: safetyBackup.path,
+        photos,
+        manifest: backup.manifest,
+        counts,
+        ...session,
+        note:
+          photos.skipped > 0
+            ? 'Existing photo files were preserved; only missing files were restored.'
+            : 'All missing photo files were restored.',
+      };
+    } catch (error) {
+      if (/rollback could not be verified/i.test(error.message || '')) {
+        maintenanceInProgress = 'recovery required';
+        dialog.showErrorBox(
+          'Database recovery required',
+          `${error.message}\n\nThe application will close to prevent use of an unverified database.`
+        );
+        setImmediate(() => app.quit());
       }
-      const relativePath = path.isAbsolute(storedPath)
-        ? path.relative(backup.manifest.photoRoot || '', path.resolve(storedPath))
-        : storedPath;
-      const backupPath = path.resolve(backup.photosDir, relativePath);
-      if (
-        !relativePath ||
-        relativePath === '..' ||
-        relativePath.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relativePath) ||
-        !backupPath.startsWith(path.resolve(backup.photosDir) + path.sep) ||
-        !fs.existsSync(backupPath) ||
-        !fs.statSync(backupPath).isFile()
-      ) {
-        throw new Error(`Selected backup is incomplete: required photo is missing (${storedPath}).`);
-      }
+      throw error;
+    } finally {
+      if (maintenanceInProgress === 'restore') maintenanceInProgress = null;
     }
-    const photos = backup.photosDir
-      ? copyDirectoryMerge(backup.photosDir, getPhotosRootDir())
-      : { copied: 0, skipped: 0, bytes: 0 };
-    const database = await restoreDatabaseFromFile(backup.dbPath);
-
-    const prisma = getPrismaClient();
-    const session = await refreshAdminSessionAfterRestore(prisma);
-    const counts = {
-      users: await prisma.user.count(),
-      customers: await prisma.customer.count(),
-      events: await prisma.event.count(),
-      templates: await prisma.template.count(),
-      sessions: await prisma.photoSession.count(),
-      photos: await prisma.photo.count(),
-      printJobs: await prisma.printJob.count(),
-    };
-
-    return {
-      success: true,
-      restoredFrom: backup.folder,
-      database,
-      photos,
-      manifest: backup.manifest,
-      counts,
-      ...session,
-      note:
-        photos.skipped > 0
-          ? 'Existing photo files were preserved; only missing files were restored.'
-          : 'All missing photo files were restored.',
-    };
   });
 
   ipcMain.handle('db:backupPhotos', async (event) => {
@@ -1655,7 +1764,12 @@ function registerDatabaseIpc({ isAllowedOrigin }) {
       return { canceled: true };
     }
 
-    return backupPhotosToDirectory(result.filePaths[0]);
+    await beginMaintenance('photo backup');
+    try {
+      return await backupPhotosToDirectory(result.filePaths[0]);
+    } finally {
+      maintenanceInProgress = null;
+    }
   });
 }
 

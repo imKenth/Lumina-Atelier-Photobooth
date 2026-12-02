@@ -1,4 +1,5 @@
 import { isValidCapturedImageDataUrl } from './photoValidation.js';
+import { validateCanvasDimensions } from './canvasSafety.js';
 
 /**
  * Camera classification and device helper utilities.
@@ -93,9 +94,10 @@ export function captureFrameFromVideo(videoEl, options = {}) {
     throw new Error('Video stream is not ready for capture.');
   }
 
+  const dimensions = validateCanvasDimensions(videoEl.videoWidth, videoEl.videoHeight);
   const canvas = document.createElement('canvas');
-  canvas.width = videoEl.videoWidth;
-  canvas.height = videoEl.videoHeight;
+  canvas.width = dimensions.width;
+  canvas.height = dimensions.height;
 
   const ctx = canvas.getContext('2d');
   if (!ctx) {
@@ -116,8 +118,8 @@ export function captureFrameFromVideo(videoEl, options = {}) {
 
     return {
       dataUrl,
-      width: canvas.width,
-      height: canvas.height,
+      width: dimensions.width,
+      height: dimensions.height,
       timestamp: Date.now(),
     };
   } catch (error) {

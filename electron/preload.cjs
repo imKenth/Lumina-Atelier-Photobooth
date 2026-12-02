@@ -112,6 +112,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dbSaveSessionComposition: (payload) => ipcRenderer.invoke('db:saveSessionComposition', payload),
   dbCompleteSession: (sessionId) => ipcRenderer.invoke('db:completeSession', sessionId),
   dbListSessions: (limit) => ipcRenderer.invoke('db:listSessions', limit),
+  dbResumeSession: (sessionId) => ipcRenderer.invoke('db:resumeSession', sessionId),
   dbListGallery: () => ipcRenderer.invoke('db:listGallery'),
   dbDeletePhoto: (photoId) => ipcRenderer.invoke('db:deletePhoto', photoId),
 

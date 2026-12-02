@@ -1,8 +1,10 @@
 const { app } = require('electron');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { PrismaClient } = require('@prisma/client');
 const { ensurePhase6Schema } = require('./phase6Schema.cjs');
+const { swapDatabaseFileWithRollback } = require('./backupService.cjs');
 
 let prisma = null;
 let currentDbPath = null;
@@ -365,7 +367,17 @@ async function validateDatabaseFile(sourcePath) {
       "SELECT name FROM sqlite_master WHERE type='table';"
     );
     const names = new Set(tables.map((row) => row.name));
-    const required = ['User', 'Customer', 'Event', 'Template', 'PhotoSession', 'Photo', 'PrintJob', 'BusinessSettings'];
+    const required = [
+      'User',
+      'Customer',
+      'Event',
+      'Template',
+      'PhotoSession',
+      'Photo',
+      'Transaction',
+      'PrintJob',
+      'BusinessSettings',
+    ];
     const missing = required.filter((name) => !names.has(name));
     if (missing.length) {
       throw new Error(`Backup is missing required Lumina tables: ${missing.join(', ')}.`);
@@ -383,6 +395,13 @@ async function validateDatabaseFile(sourcePath) {
       );
       storedPaths.push(...eventRows.map((row) => row.footerPhotoPath).filter(Boolean));
     }
+    const printJobColumns = await validator.$queryRawUnsafe('PRAGMA table_info("PrintJob");');
+    if (printJobColumns.some((column) => column.name === 'compositionPath')) {
+      const printJobRows = await validator.$queryRawUnsafe(
+        'SELECT "compositionPath" FROM "PrintJob" WHERE "compositionPath" IS NOT NULL;'
+      );
+      storedPaths.push(...printJobRows.map((row) => row.compositionPath).filter(Boolean));
+    }
     return storedPaths;
   } finally {
     await validator.$disconnect();
@@ -392,33 +411,37 @@ async function validateDatabaseFile(sourcePath) {
 /**
  * Validates and restores a SQLite backup file over the active database.
  */
-async function restoreDatabaseFromFile(sourcePath) {
-  await validateDatabaseFile(sourcePath);
+async function restoreDatabaseFromFile(sourcePath, safetyBackupPath) {
+  // Validate only the staged copy. Opening the selected backup in place could
+  // create SQLite sidecar files inside the backup folder.
   const dbPath = getDatabaseFilePath();
   if (path.resolve(dbPath).toLowerCase() === path.resolve(sourcePath).toLowerCase()) {
     throw new Error('The active database cannot be selected as its own restore source.');
   }
-  const safetyCopy = `${dbPath}.pre-restore.bak`;
-
-  await disconnectDatabase();
+  if (!safetyBackupPath || !fs.existsSync(safetyBackupPath)) {
+    throw new Error('A verified pre-restore safety backup is required.');
+  }
+  const stagedPath = path.join(
+    path.dirname(dbPath),
+    `.photobooth-restore-${process.pid}-${crypto.randomBytes(8).toString('hex')}.tmp`
+  );
   try {
-    if (fs.existsSync(dbPath)) {
-      fs.copyFileSync(dbPath, safetyCopy);
-    }
-    // Remove WAL/SHM sidecars if present before replacing
-    if (fs.existsSync(`${dbPath}-wal`)) fs.unlinkSync(`${dbPath}-wal`);
-    if (fs.existsSync(`${dbPath}-shm`)) fs.unlinkSync(`${dbPath}-shm`);
-
-    fs.copyFileSync(sourcePath, dbPath);
-    const client = await initializeDatabase();
-    // Sanity check query
-    await client.businessSettings.findFirst();
-    return { success: true, restoredFrom: sourcePath };
+    fs.copyFileSync(sourcePath, stagedPath, fs.constants.COPYFILE_EXCL);
+    await validateDatabaseFile(stagedPath);
+    const restored = await swapDatabaseFileWithRollback({
+      databasePath: dbPath,
+      stagedDatabasePath: stagedPath,
+      safetyBackupPath,
+      disconnect: disconnectDatabase,
+      initialize: initializeDatabase,
+      verifyDatabase: validateDatabaseFile,
+    });
+    return { success: true, restoredFrom: sourcePath, safetyBackupPath: restored.safetyBackupPath };
   } catch (err) {
-    // Rollback to safety copy if restore failed
-    if (fs.existsSync(safetyCopy)) {
-      fs.copyFileSync(safetyCopy, dbPath);
-      await initializeDatabase();
+    try {
+      if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
+    } catch {
+      // The staged file is uniquely named and is not used as a live database.
     }
     throw err;
   }

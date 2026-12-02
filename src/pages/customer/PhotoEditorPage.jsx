@@ -110,6 +110,18 @@ export default function PhotoEditorPage() {
     };
   }, [selectedTemplate, capturedSlots, editorConfig, canvasMounted]);
 
+  useEffect(() => {
+    const requiredShots = Number(selectedTemplate?.shots);
+    if (
+      Number.isInteger(requiredShots) &&
+      requiredShots > 0 &&
+      countCapturedPhotos(capturedSlots) < requiredShots
+    ) {
+      toast.error('Capture all required photos before editing this session.');
+      navigate('/booth/camera', { replace: true });
+    }
+  }, [capturedSlots, navigate, selectedTemplate]);
+
   // Handle Adjustment Sliders
   const handleAdjustmentChange = (key, value) => {
     setEditorConfig((prev) => ({

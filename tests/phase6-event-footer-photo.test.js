@@ -692,7 +692,7 @@ test('shared editor, export, repair, and print paths use the event-aware composi
   const ipc = source('electron/ipc/databaseIpc.cjs');
   assert.match(welcome, /id="booth-event"/);
   assert.match(welcome, /listBoothEvents\(\)/);
-  assert.match(context, /eventId: selectedEventIdRef\.current \? Number/);
+  assert.match(context, /const expectedEventId = selectedEventIdRef\.current/);
   assert.match(context, /eventName: event\?\.eventName \|\| ''/);
   assert.match(context, /eventType: event\?\.eventType \|\| ''/);
   assert.match(bridge, /listBoothEvents:/);
@@ -704,7 +704,7 @@ test('shared editor, export, repair, and print paths use the event-aware composi
 });
 
 test('event footer images are included in backup reference validation and additive schema', () => {
-  const ipc = source('electron/ipc/databaseIpc.cjs');
+  const coordinator = source('electron/services/backupCoordinator.cjs');
   const schema = source('prisma/schema.prisma');
   const migration = source('prisma/migrations/20261202010000_event_footer_photo/migration.sql');
   const upgrade = source('electron/services/phase6Schema.cjs');
@@ -712,6 +712,6 @@ test('event footer images are included in backup reference validation and additi
   assert.match(schema, /footerPhotoPath\s+String\?/);
   assert.match(migration, /ALTER TABLE "Event" ADD COLUMN "footerPhotoPath" TEXT/);
   assert.match(upgrade, /\['Event', 'footerPhotoPath', 'TEXT'\]/);
-  assert.match(ipc, /select: \{ footerPhotoPath: true \}/);
+  assert.match(coordinator, /select: \{ footerPhotoPath: true \}/);
   assert.match(backupValidation, /footerPhotoPath/);
 });

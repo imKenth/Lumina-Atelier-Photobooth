@@ -35,6 +35,8 @@ function createPrinterIpc({ isAllowedOrigin, dependencies = {} }) {
   const cryptoLib = dependencies.crypto || crypto;
   const printService =
     dependencies.printService || require('../services/printService.cjs');
+  const recordPrintSuccess =
+    dependencies.recordPrintSuccess || require('../services/printProof.cjs').recordPrintSuccess;
   const storage = dependencies.storage || require('../services/storageService.cjs');
 
   const {
@@ -271,6 +273,14 @@ function createPrinterIpc({ isAllowedOrigin, dependencies = {} }) {
         };
       }
 
+      recordPrintSuccess({
+        jobId: normalized.jobId,
+        imagePath: normalized.imagePath,
+        printerName: normalized.printerName,
+        copies: normalized.copies,
+        paperSize: normalized.paperSize,
+        orientation: normalized.orientation,
+      });
       return {
         success: true,
         jobId: normalized.jobId,
