@@ -1,5 +1,11 @@
 const { app, BrowserWindow, dialog, session } = require('electron');
 const path = require('node:path');
+
+// Keep the existing user-data folder even after the packaged product name
+// changes. Production databases and photos live here.
+const LEGACY_USER_DATA_FOLDER = 'photobooth-system';
+app.setPath('userData', path.join(app.getPath('appData'), LEGACY_USER_DATA_FOLDER));
+
 const { registerSystemIpc } = require('./ipc/systemIpc.cjs');
 const { registerPrinterIpc } = require('./ipc/printerIpc.cjs');
 const { registerDatabaseIpc } = require('./ipc/databaseIpc.cjs');

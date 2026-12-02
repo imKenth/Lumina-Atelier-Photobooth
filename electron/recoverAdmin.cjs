@@ -11,6 +11,7 @@ const {
 } = require('./services/adminRecovery.cjs');
 
 app.setName(packageName);
+app.setPath('userData', path.join(app.getPath('appData'), packageName));
 
 function selectDatabasePath() {
   const args = process.argv.slice(2);
