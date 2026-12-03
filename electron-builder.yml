@@ -41,6 +41,16 @@ asarUnpack:
   - node_modules/@prisma/client/**
   - prisma/migrations/**
 
+# electron-builder's dependency walker skips dot-directories such as
+# node_modules/.prisma. Copy the generated client explicitly so its native
+# query engine is available next to the unpacked @prisma/client package.
+extraResources:
+  - from: node_modules/.prisma/client
+    to: app.asar.unpacked/node_modules/.prisma/client
+    filter:
+      - "**/*"
+      - "!**/*.tmp*"
+
 npmRebuild: false
 
 win:
