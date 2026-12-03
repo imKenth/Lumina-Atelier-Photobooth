@@ -1,0 +1,67 @@
+appId: com.luminaatelier.photobooth
+productName: Lumina Atelier Photobooth
+copyright: Copyright © 2026 Lumina Atelier
+
+directories:
+  output: release
+  buildResources: build
+
+# The renderer is pre-bundled by Vite. Only the Electron main process, the
+# generated Prisma client, and the migration files are needed at runtime.
+files:
+  - "**/*"
+  - "!src/**"
+  - "!tests/**"
+  - "!docs/**"
+  - "!build/**"
+  - "!release/**"
+  - "!prisma/prisma/**"
+  - "!**/*.db"
+  - "!**/*.db-journal"
+  - "!**/*.db-wal"
+  - "!**/*.db-shm"
+  - "!**/*.sqlite"
+  - "!**/*.sqlite3"
+  - "!**/*.map"
+  - "!**/*.md"
+  - "!**/*.log"
+  - "!.gitignore"
+  - "!index.html"
+  - "!vite.config.js"
+  - "!node_modules/.cache/**"
+  - "!node_modules/.prisma/client/*.tmp*"
+  - "!node_modules/@prisma/engines/**"
+  - "!node_modules/prisma/**"
+
+# Prisma loads a native query engine. Native binaries and the generated client
+# must live outside the asar archive, and migrations are unpacked so they can be
+# read from disk on first launch.
+asarUnpack:
+  - node_modules/.prisma/client/**
+  - node_modules/@prisma/client/**
+  - prisma/migrations/**
+
+npmRebuild: false
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: Lumina-Atelier-Photobooth-Setup-${version}-${arch}.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Lumina Atelier Photobooth
+  uninstallDisplayName: Lumina Atelier Photobooth
+  deleteAppDataOnUninstall: false
+  runAfterFinish: false
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico

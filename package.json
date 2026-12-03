@@ -1,21 +1,27 @@
 {
   "name": "photobooth-system",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "Commercial Desktop Photobooth System built with Electron, React, Vite, and Tailwind CSS v4",
+  "description": "Lumina Atelier Photobooth — commercial desktop photobooth built with Electron, React, Vite, and Tailwind CSS v4",
+  "author": "Lumina Atelier",
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev:vite": "vite --host 127.0.0.1 --port 5173 --strictPort",
     "dev:electron": "wait-on http-get://127.0.0.1:5173 && cross-env NODE_ENV=development electron .",
     "dev": "concurrently --kill-others --names \"VITE,ELECTRON\" --prefix-colors \"cyan,magenta\" \"npm.cmd run dev:vite\" \"npm.cmd run dev:electron\"",
+    "prebuild": "prisma generate",
     "build": "vite build",
     "test": "node --test tests",
     "recover-admin": "electron electron/recoverAdmin.cjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
-    "start": "cross-env NODE_ENV=production electron ."
+    "prestart": "npm run build",
+    "start": "cross-env NODE_ENV=production electron .",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder --win nsis"
   },
   "dependencies": {
+    "@prisma/client": "^5.22.0",
     "bcryptjs": "^3.0.3",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
@@ -24,12 +30,12 @@
     "sonner": "^2.0.8"
   },
   "devDependencies": {
-    "@prisma/client": "^5.22.0",
     "@tailwindcss/vite": "^4.1.8",
     "@vitejs/plugin-react": "^4.5.0",
     "concurrently": "^9.1.2",
-    "cross-env": "^7.0.3",
-    "electron": "^36.3.2",
+    "cross-env": "^10.1.0",
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0",
     "prisma": "^5.22.0",
     "tailwindcss": "^4.1.8",
     "vite": "^6.3.5",
