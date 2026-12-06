@@ -41,11 +41,18 @@ asarUnpack:
 
 # Copy Prisma client to resources/node_modules so it is found by Node's
 # search path and stays outside the ASAR for engine execution.
+# electron-builder defaults to putting extraResources in the root of the
+# unpacked resources folder. We must ensure the structure replicates node_modules
+# exactly so that the require() calls succeed.
 extraResources:
   - from: node_modules/.prisma
     to: node_modules/.prisma
+    filter:
+      - "**/*"
   - from: node_modules/@prisma/client
     to: node_modules/@prisma/client
+    filter:
+      - "**/*"
 
 npmRebuild: false
 
