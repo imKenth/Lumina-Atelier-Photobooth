@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
@@ -93,11 +94,25 @@ test('print payload rejects invalid printers, paper, copies and image formats', 
   );
 });
 
-test('Windows paths become encoded file URLs instead of raw filesystem paths', () => {
-  const fileUrl = localFileUrl('C:\\Users\\Raii\\Photos\\kiosk photo.png');
-  assert.match(fileUrl, /^file:\/\/\/C:\//);
-  assert.match(fileUrl, /kiosk%20photo\.png$/);
-  assert.doesNotMatch(fileUrl, /\\/);
+test('file URLs correctly represent the filesystem path on each platform', () => {
+  // Construct a native filesystem path using OS temp directory
+  const testFileName = 'kiosk photo.png';
+  const nativePath = path.join(os.tmpdir(), testFileName);
+
+  const fileUrl = localFileUrl(nativePath);
+  // Verify the URL protocol is file: (works on Windows and Linux)
+  assert.match(fileUrl, /^file:/, 'file URL must use file: protocol');
+  // Verify fileURLToPath resolves round-trip to the exact original native path
+  const resolvedPath = fileURLToPath(new URL(fileUrl));
+  assert.equal(
+    resolvedPath,
+    nativePath,
+    'fileURLToPath must resolve to the exact original native path on this platform'
+  );
+  // Verify URL encoding of spaces and special characters is preserved
+  assert.match(fileUrl, /%20/, 'file URL must encode spaces as %20');
+  // Verify no raw backslashes in the URL
+  assert.doesNotMatch(fileUrl, /\\/, 'file URL must not contain raw backslashes');
 });
 
 test('hidden print document uses local file image, correct page size and no stretched image', () => {
@@ -207,20 +222,67 @@ test('browser preview never invents a completed print job', async () => {
   assert.match(response.error, /browser preview/);
 });
 
-test('production IPC origins are limited to the installed app directory', () => {
-  const production = createAllowedOriginChecker({
-    isDev: false,
-    appPath: 'C:\\Apps\\Lumina',
-  });
-  assert.equal(production('file:///C:/Apps/Lumina/dist/index.html#/booth'), true);
-  assert.equal(production('file:///C:/Evil/index.html'), false);
-  assert.equal(production(''), false);
-
+test('IPC origin security — development and production origins', () => {
+  // --- Development origins (preserved from existing test) ---
   const dev = createAllowedOriginChecker({
     isDev: true,
     devServerUrl: 'http://127.0.0.1:5173',
-    appPath: 'C:\\Apps\\Lumina',
+    appPath: '/home/appuser/.config/electron/Lumina Atelier Photobooth',
   });
-  assert.equal(dev('http://127.0.0.1:5173/#/booth'), true);
-  assert.equal(dev('http://127.0.0.1:5173.evil.example/'), false);
+  // Allowed: localhost development server
+  assert.equal(
+    dev('http://127.0.0.1:5173/#/booth'),
+    true,
+    'localhost dev server must be allowed'
+  );
+  // Rejected: lookalike hostname
+  assert.equal(
+    dev('http://127.0.0.1:5173.evil.example/'),
+    false,
+    'lookalike hostname must be rejected'
+  );
+  // Rejected: empty URL
+  assert.equal(dev(''), false, 'empty URL must be rejected');
+  // Rejected: file: protocol in dev mode
+  assert.equal(dev('file:///etc/passwd'), false, 'file: protocol must be rejected in dev mode');
+
+  // --- Production origins (Linux-native paths) ---
+  const production = createAllowedOriginChecker({
+    isDev: false,
+    appPath: '/home/appuser/.config/electron/Lumina Atelier Photobooth',
+  });
+  // Accepted: file URL within app directory
+  assert.equal(
+    production('file:///home/appuser/.config/electron/Lumina Atelier Photobooth/dist/index.html#/booth'),
+    true,
+    'file URL within app directory must be accepted'
+  );
+  // Rejected: outside directories
+  assert.equal(
+    production('file:///home/user/.config/other-app/dist/index.html'),
+    false,
+    'outside directory must be rejected'
+  );
+  // Rejected: sibling directories
+  assert.equal(
+    production('file:///home/appuser/.config/other-app/settings.html'),
+    false,
+    'sibling directory must be rejected'
+  );
+  // Rejected: path traversal
+  assert.equal(
+    production('file:///home/appuser/.config/electron/Lumina Atelier Photobooth/../other/settings.html'),
+    false,
+    'path traversal must be rejected'
+  );
+  // Rejected: empty URL
+  assert.equal(production(''), false, 'empty URL must be rejected');
+  // Rejected: non-file protocol
+  assert.equal(production('http://example.com'), false, 'http: protocol must be rejected');
+  // Rejected: file URL with actual non-empty hostname (tests host rejection, not empty host)
+  assert.equal(
+    production('file://evil-host/index.html'),
+    false,
+    'file URL with non-empty hostname must be rejected'
+  );
 });

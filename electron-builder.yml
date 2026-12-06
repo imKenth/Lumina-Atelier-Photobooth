@@ -29,27 +29,23 @@ files:
   - "!index.html"
   - "!vite.config.js"
   - "!node_modules/.cache/**"
-  - "!node_modules/.prisma/client/*.tmp*"
-  - "!node_modules/@prisma/engines/**"
-  - "!node_modules/prisma/**"
+  # Ensure the main process and migrations are included.
+  # We exclude the prisma client from ASAR and include it via extraResources
+  # to ensure reliable module resolution and native engine execution.
+  - "!node_modules/@prisma/client/**"
+  - "!node_modules/.prisma/client/**"
 
-# Prisma loads a native query engine. Native binaries and the generated client
-# must live outside the asar archive, and migrations are unpacked so they can be
-# read from disk on first launch.
+# Unpack migrations so they can be read by the database initializer.
 asarUnpack:
-  - node_modules/.prisma/client/**
-  - node_modules/@prisma/client/**
-  - prisma/migrations/**
+  - "prisma/migrations/**"
 
-# electron-builder's dependency walker skips dot-directories such as
-# node_modules/.prisma. Copy the generated client explicitly so its native
-# query engine is available next to the unpacked @prisma/client package.
+# Copy Prisma client to resources/node_modules so it is found by Node's
+# search path and stays outside the ASAR for engine execution.
 extraResources:
-  - from: node_modules/.prisma/client
-    to: app.asar.unpacked/node_modules/.prisma/client
-    filter:
-      - "**/*"
-      - "!**/*.tmp*"
+  - from: node_modules/.prisma
+    to: node_modules/.prisma
+  - from: node_modules/@prisma/client
+    to: node_modules/@prisma/client
 
 npmRebuild: false
 
